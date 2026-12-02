@@ -14,7 +14,8 @@ async def lifespan(app: FastAPI):
 
     # Test MongoDB connection
     await test_database()
-
+import pyrogram
+print("Pyrogram version:", pyrogram.__version__)
     try:
         # Start Telegram bot
         await bot.start()
