@@ -1,0 +1,7 @@
+pyrofork
+tgcrypto
+motor
+aiohttp
+fastapi
+uvicorn
+python-dotenv
