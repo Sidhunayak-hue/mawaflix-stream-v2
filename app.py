@@ -26,21 +26,13 @@ async def lifespan(app: FastAPI):
         print(f"⏳ FloodWait: waiting {e.value} seconds...")
         await asyncio.sleep(e.value)
         await bot.start()
+
+        me = await bot.get_me()
+        print(f"Logged in as @{me.username} ({me.id})")
+
         print("✅ Bot started after FloodWait!")
 
     yield
-
-    print("🛑 Stopping bot...")
-
-    try:
-        if bot.is_connected:
-            await bot.stop()
-    except RuntimeError as e:
-        print(f"Ignoring shutdown error: {e}")
-    except Exception as e:
-        print(f"Shutdown error: {e}")
-
-    print("✅ Shutdown complete!")
 
 
 app = FastAPI(lifespan=lifespan)
