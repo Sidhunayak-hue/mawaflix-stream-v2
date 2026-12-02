@@ -1,10 +1,10 @@
-import os
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from pyrogram import Client
 
-API_ID = int(os.getenv("API_ID", "0"))
-API_HASH = os.getenv("API_HASH", "")
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+from config import API_ID, API_HASH, BOT_TOKEN
+from database import test_database
 
 bot = Client(
     "MawaFlixStream",
@@ -13,23 +13,30 @@ bot = Client(
     bot_token=BOT_TOKEN
 )
 
-app = FastAPI()
 
-@app.on_event("startup")
-async def startup():
-    print("Starting bot...")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    print("🚀 Starting MawaFlix Stream...")
+
+    await test_database()
+
     await bot.start()
-    print("Bot started successfully!")
+    print("✅ Bot started successfully!")
 
-@app.on_event("shutdown")
-async def shutdown():
-    print("Stopping bot...")
+    yield
+
+    print("🛑 Stopping bot...")
     await bot.stop()
-    print("Bot stopped!")
+    print("✅ Bot stopped successfully!")
+
+
+app = FastAPI(lifespan=lifespan)
+
 
 @app.get("/")
 async def home():
     return {
         "status": "online",
-        "bot": "MawaFlix Stream V2"
+        "project": "MawaFlix Stream V2",
+        "database": "connected"
     }
