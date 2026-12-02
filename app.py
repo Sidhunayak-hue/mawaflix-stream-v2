@@ -3,6 +3,7 @@ import asyncio
 
 from fastapi import FastAPI
 from pyrogram.errors import FloodWait
+import pyrogram
 
 from bot import bot
 from database import test_database
@@ -12,15 +13,13 @@ from database import test_database
 async def lifespan(app: FastAPI):
     print("🚀 Starting MawaFlix Stream...")
 
-    # Test MongoDB connection
     await test_database()
-import pyrogram
-print("Pyrogram version:", pyrogram.__version__)
+
+    print("Pyrogram version:", pyrogram.__version__)
+
     try:
-        # Start Telegram bot
         await bot.start()
 
-        # Verify login
         me = await bot.get_me()
         print(f"✅ Logged in as @{me.username} ({me.id})")
         print("✅ Bot started successfully!")
