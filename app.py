@@ -32,23 +32,14 @@ bot = Client(
 
 # ==================== START COMMAND ====================
 
-@bot.on_message(filters.command("start") & filters.private)
-async def start_handler(client, message):
+@bot.on_message(filters.private, group=1)
+async def debug_handler(client, message):
     logger.info(
-        "START command received from user_id=%s",
-        message.from_user.id if message.from_user else "unknown"
+        "📩 INCOMING MESSAGE: user=%s, text=%s, message_id=%s",
+        message.from_user.id if message.from_user else "unknown",
+        message.text or message.caption or message.media,
+        message.id
     )
-
-    try:
-        await message.reply_text(
-            "🔥 Welcome to MAWAFLIX STREAM!\n\n"
-            "Forward a video, document or audio file "
-            "to generate your permanent streaming link."
-        )
-        logger.info("START response sent successfully")
-
-    except Exception:
-        logger.exception("START handler failed")
 # ==================== FILE UPLOAD HANDLER ====================
 
 @bot.on_message(
