@@ -10,8 +10,17 @@ async def lifespan(app: FastAPI):
 
     await test_database()
 
+   from pyrogram.errors import FloodWait
+import asyncio
+
+try:
     await bot.start()
     print("✅ Bot started successfully!")
+except FloodWait as e:
+    print(f"⏳ FloodWait: waiting {e.value} seconds...")
+    await asyncio.sleep(e.value)
+    await bot.start()
+    print("✅ Bot started after FloodWait!")
 
     yield
 
