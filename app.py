@@ -25,9 +25,17 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    print("🛑 Stopping bot...")
-    await bot.stop()
-    print("✅ Bot stopped successfully!")
+   print("🛑 Stopping bot...")
+
+try:
+    if bot.is_connected:
+        await bot.stop()
+except RuntimeError as e:
+    print(f"Ignoring shutdown error: {e}")
+except Exception as e:
+    print(f"Shutdown error: {e}")
+
+print("✅ Shutdown complete!")
 
 
 app = FastAPI(lifespan=lifespan)
