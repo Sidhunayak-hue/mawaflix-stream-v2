@@ -2,7 +2,6 @@ import asyncio
 import logging
 import os
 import shutil
-import tempfile
 import time
 import uuid
 
@@ -31,14 +30,7 @@ bot = None
 # Pyrogram/Pyrofork streams Telegram files in chunks of up to 1 MiB.
 TELEGRAM_CHUNK_SIZE = 1024 * 1024
 
-# MKV files need a browser-compatible MP4 container. Converted files are
-# cached on Render's temporary disk so subsequent Range requests do not
-# download and convert the same MKV again.
-CACHE_DIR = Path(tempfile.gettempdir()) / "mawaflix_stream_cache"
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
-MKV_CACHE_TTL = 6 * 60 * 60
-mkv_locks = {}
-mkv_cache = {}
+# MKV files are converted progressively through FFmpeg without full-file disk caching.
 
 
 # ==================== HTTP RANGE HELPERS ====================
@@ -144,131 +136,172 @@ async def local_file_range_chunks(path: Path, start: int, end: int):
             yield data
 
 
-# ==================== MKV PREPARATION ====================
+# ==================== PROGRESSIVE MKV STREAMING ====================
 
-async def cleanup_old_mkv_cache():
-    now = time.time()
+async def read_ffmpeg_stderr(stream, unique_id: str):
+    """Drain FFmpeg stderr continuously so its pipe cannot block."""
+    recent_lines = []
 
-    for unique_id, (cached_path, created_at) in list(mkv_cache.items()):
-        if now - created_at > MKV_CACHE_TTL:
-            try:
-                cached_path.unlink(missing_ok=True)
-            except Exception:
-                logger.exception("Unable to remove old cache file: %s", cached_path)
-            mkv_cache.pop(unique_id, None)
+    while True:
+        line = await stream.readline()
+        if not line:
+            break
+
+        decoded = line.decode("utf-8", errors="replace").strip()
+        if decoded:
+            recent_lines.append(decoded)
+            if len(recent_lines) > 60:
+                recent_lines.pop(0)
+
+            if "error" in decoded.lower() or "failed" in decoded.lower():
+                logger.warning("FFmpeg [%s]: %s", unique_id, decoded)
+
+    return "\n".join(recent_lines)
 
 
-async def prepare_mkv_mp4(unique_id: str, message, original_name: str):
-    """Download and remux an MKV once, then reuse the cached MP4."""
-    await cleanup_old_mkv_cache()
+async def progressive_mkv_chunks(message, unique_id: str, original_name: str):
+    """
+    Stream Telegram MKV chunks into FFmpeg and yield fragmented MP4 output.
+    The full source file is never saved to disk.
+    """
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("FFmpeg is not installed on the server")
 
-    cached = mkv_cache.get(unique_id)
-    if cached and cached[0].is_file():
-        return cached[0]
+    command = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel", "warning",
+        "-fflags", "+genpts",
+        "-f", "matroska",
+        "-i", "pipe:0",
+        "-map", "0:v:0",
+        "-map", "0:a:0?",
+        # The supplied file is named x264, so copy its H.264 video to avoid
+        # a slow full video re-encode. Convert audio to broadly supported AAC.
+        "-c:v", "copy",
+        "-tag:v", "avc1",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-ac", "2",
+        # Fragmented MP4 can be consumed before the complete file is known.
+        "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+        "-frag_duration", "2000000",
+        "-flush_packets", "1",
+        "-max_muxing_queue_size", "1024",
+        "-f", "mp4",
+        "pipe:1",
+    ]
 
-    lock = mkv_locks.setdefault(unique_id, asyncio.Lock())
+    logger.info(
+        "Starting progressive MKV stream: id=%s name=%s",
+        unique_id,
+        original_name,
+    )
 
-    async with lock:
-        cached = mkv_cache.get(unique_id)
-        if cached and cached[0].is_file():
-            return cached[0]
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
 
-        if not shutil.which("ffmpeg"):
-            raise HTTPException(
-                status_code=503,
-                detail="FFmpeg is not installed on the server"
-            )
+    stderr_task = asyncio.create_task(
+        read_ffmpeg_stderr(process.stderr, unique_id)
+    )
 
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-        work_dir = Path(tempfile.mkdtemp(prefix=f"mawaflix_{unique_id}_"))
-        source_path = work_dir / Path(original_name).name
-        output_path = CACHE_DIR / f"{unique_id}.mp4"
+    async def feed_telegram():
+        total_received = 0
+        last_log_at = time.monotonic()
 
         try:
-            logger.info("Downloading MKV for conversion: %s", original_name)
+            async for chunk in bot.stream_media(message):
+                if not chunk:
+                    continue
 
-            downloaded_path = await bot.download_media(
-                message,
-                file_name=str(source_path)
-            )
+                process.stdin.write(chunk)
+                await process.stdin.drain()
+                total_received += len(chunk)
 
-            if not downloaded_path or not Path(downloaded_path).is_file():
-                raise HTTPException(
-                    status_code=502,
-                    detail="Telegram could not download this MKV file"
-                )
-
-            downloaded_path = str(downloaded_path)
-
-            # First try a fast remux (no video re-encoding).
-            remux_command = [
-                "ffmpeg", "-y",
-                "-i", downloaded_path,
-                "-map", "0:v:0?",
-                "-map", "0:a:0?",
-                "-c", "copy",
-                "-movflags", "+faststart",
-                "-f", "mp4",
-                str(output_path)
-            ]
-
-            logger.info("Remuxing MKV to browser-compatible MP4")
-            process = await asyncio.create_subprocess_exec(
-                *remux_command,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE
-            )
-            _, stderr = await process.communicate()
-
-            if process.returncode != 0 or not output_path.is_file():
-                logger.warning(
-                    "Fast MKV remux failed; trying H.264/AAC conversion: %s",
-                    stderr.decode(errors="replace")[-1500:]
-                )
-                output_path.unlink(missing_ok=True)
-
-                transcode_command = [
-                    "ffmpeg", "-y",
-                    "-i", downloaded_path,
-                    "-map", "0:v:0?",
-                    "-map", "0:a:0?",
-                    "-c:v", "libx264",
-                    "-preset", "veryfast",
-                    "-crf", "23",
-                    "-c:a", "aac",
-                    "-b:a", "128k",
-                    "-movflags", "+faststart",
-                    "-f", "mp4",
-                    str(output_path)
-                ]
-
-                process = await asyncio.create_subprocess_exec(
-                    *transcode_command,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.PIPE
-                )
-                _, stderr = await process.communicate()
-
-                if process.returncode != 0 or not output_path.is_file():
-                    logger.error(
-                        "MKV conversion failed: %s",
-                        stderr.decode(errors="replace")[-3000:]
+                now = time.monotonic()
+                if now - last_log_at >= 15:
+                    logger.info(
+                        "MKV input received: id=%s downloaded=%.1f MB",
+                        unique_id,
+                        total_received / (1024 * 1024),
                     )
-                    raise HTTPException(
-                        status_code=415,
-                        detail=(
-                            "This MKV could not be converted for browser playback. "
-                            "Its video/audio codecs may not be supported."
-                        )
-                    )
+                    last_log_at = now
 
-            mkv_cache[unique_id] = (output_path, time.time())
-            logger.info("MKV conversion ready: %s", output_path)
-            return output_path
-
+            logger.info(
+                "Telegram MKV input finished: id=%s total=%.1f MB",
+                unique_id,
+                total_received / (1024 * 1024),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Telegram MKV input failed: id=%s", unique_id)
+            raise
         finally:
-            shutil.rmtree(work_dir, ignore_errors=True)
+            if process.stdin and not process.stdin.is_closing():
+                process.stdin.close()
+                try:
+                    await process.stdin.wait_closed()
+                except Exception:
+                    pass
+
+    feeder_task = asyncio.create_task(feed_telegram())
+    first_output_logged = False
+
+    try:
+        while True:
+            output_chunk = await process.stdout.read(256 * 1024)
+            if not output_chunk:
+                break
+
+            if not first_output_logged:
+                logger.info(
+                    "First progressive MP4 bytes ready: id=%s",
+                    unique_id,
+                )
+                first_output_logged = True
+
+            yield output_chunk
+
+        feeder_error = None
+        try:
+            await feeder_task
+        except Exception as exc:
+            feeder_error = exc
+
+        return_code = await process.wait()
+        stderr_text = await stderr_task
+
+        if return_code != 0:
+            logger.error(
+                "Progressive MKV FFmpeg failed: id=%s returncode=%s details=%s",
+                unique_id,
+                return_code,
+                stderr_text[-3000:],
+            )
+            raise RuntimeError("FFmpeg could not produce a playable MP4 stream")
+
+        if feeder_error:
+            raise RuntimeError("Telegram stopped delivering the MKV file") from feeder_error
+
+        logger.info("Progressive MKV stream completed: id=%s", unique_id)
+
+    finally:
+        if not feeder_task.done():
+            feeder_task.cancel()
+        await asyncio.gather(feeder_task, return_exceptions=True)
+
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+        if not stderr_task.done():
+            stderr_task.cancel()
+        await asyncio.gather(stderr_task, return_exceptions=True)
 
 
 # ==================== FASTAPI LIFESPAN ====================
@@ -530,18 +563,44 @@ async def stream_response(unique_id: str, request: Request):
 
     is_mkv = extension == ".mkv" or "matroska" in mime_type
 
-    # MKV is not reliably playable in common browsers. Prepare an MP4 once,
-    # then serve its byte ranges from the cached converted file.
+    # MKV files are converted progressively: Telegram chunks go directly
+    # into FFmpeg and fragmented MP4 bytes are returned as soon as available.
     if is_mkv:
-        final_path = await prepare_mkv_mp4(unique_id, message, original_name)
-        actual_size = final_path.stat().st_size
         download_name = f"{Path(original_name).stem}.mp4"
-        source_kind = "local"
-    else:
-        # MP4 files are streamed directly from Telegram in aligned chunks.
-        actual_size = file_size
-        download_name = original_name
-        source_kind = "telegram"
+
+        if request.method == "HEAD":
+            return Response(
+                status_code=200,
+                media_type="video/mp4",
+                headers={
+                    "Cache-Control": "no-store",
+                    "Accept-Ranges": "none",
+                    "Content-Disposition": f'inline; filename="{download_name}"',
+                },
+            )
+
+        body = progressive_mkv_chunks(message, unique_id, original_name)
+        logger.info(
+            "Opening progressive MKV response: id=%s file_size=%.1f MB",
+            unique_id,
+            file_size / (1024 * 1024),
+        )
+        return StreamingResponse(
+            body,
+            status_code=200,
+            media_type="video/mp4",
+            headers={
+                "Cache-Control": "no-store",
+                "Accept-Ranges": "none",
+                "Content-Disposition": f'inline; filename="{download_name}"',
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    # MP4 files remain streamed directly from Telegram with HTTP byte ranges.
+    actual_size = file_size
+    download_name = original_name
+    source_kind = "telegram"
 
     range_header = request.headers.get("range")
 
@@ -604,5 +663,5 @@ async def health():
         "database": "connected" if db.client else "disconnected",
         "bot": "connected" if bot and bot.is_connected else "disconnected",
         "ffmpeg": bool(shutil.which("ffmpeg")),
-        "streaming": "HTTP Range enabled"
+        "streaming": "MP4 HTTP Range; MKV progressive fragmented MP4"
     }
