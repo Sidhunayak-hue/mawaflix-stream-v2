@@ -16,9 +16,12 @@ async def lifespan(app: FastAPI):
 
     try:
         await bot.start()
+
         me = await bot.get_me()
-print(f"Logged in as @{me.username} ({me.id})")
+        print(f"Logged in as @{me.username} ({me.id})")
+
         print("✅ Bot started successfully!")
+
     except FloodWait as e:
         print(f"⏳ FloodWait: waiting {e.value} seconds...")
         await asyncio.sleep(e.value)
