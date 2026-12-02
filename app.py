@@ -16,14 +16,6 @@ async def lifespan(app: FastAPI):
 
     try:
         await bot.start()
-        me = await bot.get_me()
-print(f"Logged in as @{me.username}")
-
-try:
-    updates = await bot.get_updates()
-    print(f"Updates: {updates}")
-except Exception as e:
-    print(f"get_updates error: {e}")
 
         me = await bot.get_me()
         print(f"Logged in as @{me.username} ({me.id})")
