@@ -1,60 +1,170 @@
+
+import logging
+import uuid
 from contextlib import asynccontextmanager
-import asyncio
 
 from fastapi import FastAPI
-from pyrogram.errors import FloodWait
-import pyrogram
+from pyrogram import Client, filters
 
-from bot import bot
-from database import test_database
+from config import Config
+from database import db
 
+
+# ==================== LOGGING ====================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s"
+)
+
+logger = logging.getLogger(__name__)
+
+
+# ==================== PYROGRAM BOT ====================
+
+bot = Client(
+    name="mawaflix_stream_v3",
+    api_id=Config.API_ID,
+    api_hash=Config.API_HASH,
+    bot_token=Config.BOT_TOKEN
+)
+
+
+# ==================== START COMMAND ====================
+
+@bot.on_message(filters.command("start") & filters.private)
+async def start_handler(client, message):
+
+    await message.reply_text(
+        "🔥 Welcome to MAWAFLIX STREAM!\n\n"
+        "Forward a video, document or audio file "
+        "to generate your permanent streaming link."
+    )
+
+
+# ==================== FILE UPLOAD HANDLER ====================
+
+@bot.on_message(
+    filters.private & (
+        filters.video |
+        filters.document |
+        filters.audio
+    )
+)
+async def file_handler(client, message):
+
+    status = await message.reply_text(
+        "📥 Uploading your file to MAWAFLIX..."
+    )
+
+    try:
+
+        # Check BASE_URL
+        if not Config.BASE_URL:
+            await status.edit_text(
+                "❌ BASE_URL is missing. Please configure it."
+            )
+            return
+
+        # Generate unique ID
+        unique_id = uuid.uuid4().hex
+
+        # Copy file to storage channel
+        copied_message = await client.copy_message(
+            chat_id=Config.STORAGE_CHANNEL,
+            from_chat_id=message.chat.id,
+            message_id=message.id
+        )
+
+        # Save storage message ID in MongoDB
+        await db.save_link(
+            unique_id=unique_id,
+            message_id=copied_message.id
+        )
+
+        # Generate permanent link
+        link = f"{Config.BASE_URL}/show/{unique_id}"
+
+        # Reply to user
+        await status.edit_text(
+            "✅ **Upload Successful!**\n\n"
+            f"🔗 Your Link:\n{link}\n\n"
+            "🔥 MAWAFLIX STREAM"
+        )
+
+        logger.info(
+            "File uploaded successfully. ID: %s",
+            unique_id
+        )
+
+    except Exception:
+
+        logger.exception("File upload failed")
+
+        await status.edit_text(
+            "❌ Upload Failed!\n\n"
+            "Please try again later or contact the admin."
+        )
+
+
+# ==================== FASTAPI LIFESPAN ====================
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("🚀 Starting MawaFlix Stream...")
 
-    await test_database()
+    logger.info("Starting MAWAFLIX STREAM V3...")
 
-    print("Pyrogram version:", pyrogram.__version__)
+    # Connect MongoDB
+    await db.connect()
+
+    # Start Telegram bot
+    await bot.start()
+
+    logger.info("🔥 MAWAFLIX STREAM V3 Started Successfully")
 
     try:
-        await bot.start()
+        yield
 
-        me = await bot.get_me()
-        print(f"✅ Logged in as @{me.username} ({me.id})")
-        print("✅ Bot started successfully!")
+    finally:
 
-    except FloodWait as e:
-        print(f"⏳ FloodWait: waiting {e.value} seconds...")
-        await asyncio.sleep(e.value)
+        # Stop Telegram bot
+        if bot.is_connected:
+            await bot.stop()
 
-        await bot.start()
+        # Close MongoDB connection
+        if db.client:
+            db.client.close()
 
-        me = await bot.get_me()
-        print(f"✅ Logged in as @{me.username} ({me.id})")
-        print("✅ Bot started after FloodWait!")
-
-    except Exception as e:
-        print(f"❌ Bot startup failed: {e}")
-
-    yield
+        logger.info("MAWAFLIX STREAM V3 Stopped")
 
 
-app = FastAPI(lifespan=lifespan)
+# ==================== FASTAPI APPLICATION ====================
 
+app = FastAPI(
+    title="MAWAFLIX STREAM V3",
+    description="Telegram to Web Streaming Platform",
+    version="3.0.0",
+    lifespan=lifespan
+)
+
+
+# ==================== HEALTH CHECK ====================
 
 @app.get("/")
 async def home():
+
     return {
-        "status": "online",
-        "project": "MawaFlix Stream V2",
-        "database": "connected"
+        "project": "MAWAFLIX STREAM V3",
+        "status": "running",
+        "phase": 1
     }
 
 
 @app.get("/health")
 async def health():
+
     return {
         "status": "healthy",
-        "bot_connected": bot.is_connected
+        "database": "connected" if db.client else "disconnected",
+        "bot": "connected" if bot.is_connected else "disconnected"
     }
