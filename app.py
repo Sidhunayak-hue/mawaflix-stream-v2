@@ -3,6 +3,7 @@ import logging
 import mimetypes
 import os
 import tempfile
+import time
 import uuid
 from collections import OrderedDict
 from contextlib import asynccontextmanager
@@ -13,6 +14,7 @@ from urllib.parse import quote
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pyrogram import Client, filters
+from pyrogram.errors import FloodWait
 
 from config import Config
 from database import db
@@ -49,6 +51,10 @@ chunk_cache_lock = asyncio.Lock()
 # never collide on Pyrogram's shared DC4 media session.
 telegram_stream_lock = asyncio.Lock()
 active_prefetch_keys: set[tuple[int, int, int]] = set()
+
+# Track temporary Telegram FloodWait cooldown (monotonic timestamp)
+telegram_flood_until: float = 0.0
+MAX_AUTO_FLOOD_WAIT_SECONDS = 180
 
 
 def _cleanup_session_dir(directory: Path):
@@ -100,6 +106,7 @@ async def _put_cached_chunk(key: tuple[int, int, int], data: bytes):
 
 async def _fetch_chunk_window(message, start_chunk: int, count: int):
     """Fetch a window of 1 MiB chunks under telegram_stream_lock and store in RAM LRU cache."""
+    global telegram_flood_until
     chat_id = message.chat.id
     message_id = message.id
 
@@ -107,20 +114,43 @@ async def _fetch_chunk_window(message, start_chunk: int, count: int):
         if await _get_cached_chunk((chat_id, message_id, start_chunk)) is not None:
             return
 
-        current_chunk = start_chunk
-        async for chunk in bot.stream_media(
-            message,
-            offset=start_chunk,
-            limit=count
-        ):
-            if chunk:
-                await _put_cached_chunk((chat_id, message_id, current_chunk), chunk)
-            current_chunk += 1
+        now = time.monotonic()
+        if now < telegram_flood_until:
+            remaining = round(telegram_flood_until - now, 1)
+            logger.warning("Skipping Telegram fetch during active FloodWait (%.1fs left)", remaining)
+            return
+
+        for attempt in range(2):
+            current_chunk = start_chunk
+            try:
+                async for chunk in bot.stream_media(
+                    message,
+                    offset=start_chunk,
+                    limit=count
+                ):
+                    if chunk:
+                        await _put_cached_chunk((chat_id, message_id, current_chunk), chunk)
+                    current_chunk += 1
+                return
+            except FloodWait as exc:
+                wait_s = int(getattr(exc, "value", 0) or 0)
+                telegram_flood_until = max(telegram_flood_until, time.monotonic() + wait_s)
+                logger.warning(
+                    "Telegram FloodWait (%ss) on chunk %s (attempt %s/2)",
+                    wait_s, start_chunk, attempt + 1
+                )
+                if attempt == 0 and 0 < wait_s <= MAX_AUTO_FLOOD_WAIT_SECONDS:
+                    await asyncio.sleep(wait_s + 1)
+                else:
+                    return
 
 
 def _schedule_prefetch(message, next_chunk: int, total_chunks: int):
     """Warm the next read-ahead window in the background without blocking active playback."""
     if next_chunk >= total_chunks or telegram_stream_lock.locked():
+        return
+
+    if time.monotonic() < telegram_flood_until:
         return
 
     key = (message.chat.id, message.id, next_chunk)
@@ -901,6 +931,7 @@ async def stream_video(unique_id: str, request: Request):
 
 @app.get("/health")
 async def health():
+    flood_remaining = max(0.0, round(telegram_flood_until - time.monotonic(), 1))
     return {
         "status": "healthy",
         "database": "connected" if db.client else "disconnected",
@@ -908,5 +939,6 @@ async def health():
         "disk_download": "disabled",
         "chunk_cache_bytes": chunk_cache_bytes,
         "max_chunk_cache_bytes": MAX_CHUNK_CACHE_BYTES,
+        "flood_wait_remaining_s": flood_remaining,
         "streaming": "Serialized Read-Ahead HTTP Range enabled"
     }
