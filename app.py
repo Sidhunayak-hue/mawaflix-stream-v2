@@ -2,6 +2,7 @@ import asyncio
 import logging
 import mimetypes
 import os
+import shutil
 import tempfile
 import time
 import uuid
@@ -30,6 +31,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 bot = None
+FFMPEG_BIN = shutil.which("ffmpeg")
 
 # Pyrogram/Pyrofork streams Telegram files in chunks of up to 1 MiB.
 TELEGRAM_CHUNK_SIZE = 1024 * 1024
@@ -430,27 +432,33 @@ def build_stream_headers(
     filename: str,
     is_partial: bool,
     force_download: bool = False,
+    live_remux: bool = False,
 ):
     safe_name = os.path.basename(filename).replace('"', "")
+    if live_remux:
+        base_stem = Path(safe_name).stem or f"mawaflix_{unique_id}"
+        safe_name = f"{base_stem}.mp4"
+
     disposition = "attachment" if force_download else "inline"
 
     cache_control = (
         "private, no-store"
-        if force_download
+        if (force_download or live_remux)
         else "public, max-age=86400, s-maxage=604800, immutable"
     )
 
     headers = {
-        "Accept-Ranges": "bytes",
-        "Content-Length": str(end - start + 1),
         "Content-Disposition": f'{disposition}; filename="{safe_name}"',
         "Cache-Control": cache_control,
         "ETag": f'"{unique_id}-{file_size}"',
         "X-Accel-Buffering": "no",
     }
 
-    if is_partial:
-        headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+    if not live_remux:
+        headers["Accept-Ranges"] = "bytes"
+        headers["Content-Length"] = str(end - start + 1)
+        if is_partial:
+            headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
 
     return headers
 
@@ -503,6 +511,75 @@ async def telegram_range_chunks(message, start: int, end: int, file_size: int):
         )
 
 
+async def ffmpeg_audio_stream_chunks(message, file_size: int, audio_idx: int):
+    """Pipe Telegram media into ffmpeg to select audio stream `0:a:<audio_idx>` as fragmented MP4."""
+    if not FFMPEG_BIN:
+        raise RuntimeError("ffmpeg binary not found")
+
+    cmd = [
+        FFMPEG_BIN,
+        "-loglevel", "error",
+        "-i", "pipe:0",
+        "-map", "0:v:0",
+        "-map", f"0:a:{audio_idx}?",
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-b:a", "128k",
+        "-ac", "2",
+        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+        "-f", "mp4",
+        "pipe:1",
+    ]
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    async def _feed_stdin():
+        try:
+            async for piece in telegram_range_chunks(message, 0, file_size - 1, file_size):
+                if proc.stdin is None or proc.stdin.is_closing():
+                    break
+                proc.stdin.write(piece)
+                await proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError, asyncio.CancelledError):
+            pass
+        except Exception:
+            logger.exception("Error feeding media stream into ffmpeg")
+        finally:
+            if proc.stdin and not proc.stdin.is_closing():
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+
+    feeder_task = asyncio.create_task(_feed_stdin())
+
+    try:
+        while proc.stdout is not None:
+            out_chunk = await proc.stdout.read(256 * 1024)
+            if not out_chunk:
+                break
+            yield out_chunk
+    finally:
+        if not feeder_task.done():
+            feeder_task.cancel()
+            try:
+                await feeder_task
+            except asyncio.CancelledError:
+                pass
+
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        await proc.wait()
+
+
 # ==================== MEDIA RESOLUTION & TRACK INSPECTION ====================
 
 async def resolve_media_context(unique_id: str):
@@ -549,7 +626,12 @@ async def detect_media_tracks(unique_id: str, message, file_size: int, is_mkv: b
         return mkv_tracks_cache[unique_id]
 
     if not is_mkv:
-        result = {"audio_tracks": [], "subtitle_tracks": [], "source": "container"}
+        result = {
+            "audio_tracks": [],
+            "subtitle_tracks": [],
+            "source": "container",
+            "in_page_audio_switch": bool(FFMPEG_BIN),
+        }
         mkv_tracks_cache[unique_id] = result
         return result
 
@@ -563,6 +645,7 @@ async def detect_media_tracks(unique_id: str, message, file_size: int, is_mkv: b
         "audio_tracks": parsed["audio_tracks"],
         "subtitle_tracks": parsed["subtitle_tracks"],
         "source": "mkv_header",
+        "in_page_audio_switch": bool(FFMPEG_BIN),
     }
     if result["audio_tracks"] or result["subtitle_tracks"]:
         if len(mkv_tracks_cache) > 512:
@@ -973,7 +1056,7 @@ async def show_page(unique_id: str, request: Request):
                     <span class="pill">{escape(source_mime)}</span>
                 </div>
                 <h1 class="filename">{escape(original_name)}</h1>
-                <p class="subtext">Direct zero-disk stream from Telegram. Use VLC or MX Player for multi-audio/subtitle MKV files.</p>
+                <p class="subtext">Direct zero-disk stream from Telegram. Switch audio language directly in the player or open in VLC / MX Player.</p>
                 {mkv_banner}
 
                 <div class="controls-grid">
@@ -1014,6 +1097,8 @@ async def show_page(unique_id: str, request: Request):
         <footer>TM MAWA FLIX STREAM</footer>
         <script>
             const uniqueId = {quote(unique_id)!r};
+            const baseStreamUrl = "/stream/" + encodeURIComponent(uniqueId);
+            const sourceMime = {source_mime!r};
             const video = document.getElementById("video-player");
             const status = document.getElementById("player-status");
             const copyBtn = document.getElementById("copy-link-btn");
@@ -1025,10 +1110,34 @@ async def show_page(unique_id: str, request: Request):
 
             let detectedAudioTracks = [];
             let detectedSubtitleTracks = [];
+            let inPageAudioSwitch = false;
 
             function setExternalPlayerHighlight(active) {{
                 if (vlcBtn) vlcBtn.classList.toggle("primary", active);
                 if (mxBtn) mxBtn.classList.toggle("primary", active);
+            }}
+
+            function applyVideoSrc(url, mime, resumeTime = 0, shouldPlay = false) {{
+                const sourceEl = video.querySelector("source");
+                if (sourceEl) {{
+                    sourceEl.src = url;
+                    if (mime) sourceEl.type = mime;
+                }}
+                video.src = url;
+                video.load();
+
+                if (resumeTime > 0.5) {{
+                    video.addEventListener("loadedmetadata", function onMeta() {{
+                        video.removeEventListener("loadedmetadata", onMeta);
+                        try {{ video.currentTime = resumeTime; }} catch (_) {{}}
+                        if (shouldPlay) video.play().catch(() => {{}});
+                    }});
+                }} else if (shouldPlay) {{
+                    video.addEventListener("canplay", function onCanPlay() {{
+                        video.removeEventListener("canplay", onCanPlay);
+                        video.play().catch(() => {{}});
+                    }});
+                }}
             }}
 
             aspectSelect.addEventListener("change", () => {{
@@ -1065,7 +1174,7 @@ async def show_page(unique_id: str, request: Request):
                         audioSelect.appendChild(opt);
                     }});
                 }} else {{
-                    audioSelect.innerHTML = '<option value="">Default Track (Use VLC/MX for MKV)</option>';
+                    audioSelect.innerHTML = '<option value="">Default Track</option>';
                 }}
             }}
 
@@ -1099,6 +1208,7 @@ async def show_page(unique_id: str, request: Request):
                     const data = await res.json();
                     detectedAudioTracks = Array.isArray(data.audio_tracks) ? data.audio_tracks : [];
                     detectedSubtitleTracks = Array.isArray(data.subtitle_tracks) ? data.subtitle_tracks : [];
+                    inPageAudioSwitch = Boolean(data.in_page_audio_switch);
                     renderAudioOptions();
                     renderSubtitleOptions();
                 }} catch (_) {{
@@ -1108,7 +1218,7 @@ async def show_page(unique_id: str, request: Request):
 
             audioSelect.addEventListener("change", () => {{
                 const selectedOpt = audioSelect.options[audioSelect.selectedIndex];
-                if (!selectedOpt) return;
+                if (!selectedOpt || audioSelect.value === "") return;
 
                 if (video.audioTracks && video.audioTracks.length > 0 && selectedOpt.dataset.native === "1") {{
                     const targetIdx = Number(audioSelect.value);
@@ -1121,11 +1231,23 @@ async def show_page(unique_id: str, request: Request):
                 }}
 
                 const idx = Number(audioSelect.value);
-                if (idx > 0) {{
+                const resumeTime = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+                const shouldPlay = !video.paused;
+
+                if (inPageAudioSwitch) {{
+                    const targetUrl = idx === 0
+                        ? baseStreamUrl
+                        : `${{baseStreamUrl}}?audio=${{encodeURIComponent(String(idx))}}`;
+                    const targetMime = idx === 0 ? sourceMime : "video/mp4";
+                    setExternalPlayerHighlight(false);
+                    status.textContent = `Switching stream audio to "${{selectedOpt.textContent}}"...`;
+                    applyVideoSrc(targetUrl, targetMime, resumeTime, shouldPlay);
+                }} else if (idx > 0) {{
                     setExternalPlayerHighlight(true);
-                    status.textContent = `Selected "${{selectedOpt.textContent}}" — tap "Open in VLC" or "Open in MX Player" to switch audio tracks smoothly.`;
+                    status.textContent = `Selected "${{selectedOpt.textContent}}" — ffmpeg isn't installed on server; tap "Open in VLC" or "Open in MX Player" to switch audio tracks.`;
                 }} else {{
                     setExternalPlayerHighlight(false);
+                    applyVideoSrc(baseStreamUrl, sourceMime, resumeTime, shouldPlay);
                     status.textContent = `Playing default audio track (${{selectedOpt.textContent}})`;
                 }}
             }});
@@ -1161,7 +1283,7 @@ async def show_page(unique_id: str, request: Request):
             video.addEventListener("waiting", () => {{ status.textContent = "Buffering stream..."; }});
             video.addEventListener("playing", () => {{ status.textContent = "Playing stream"; }});
             video.addEventListener("error", () => {{
-                status.textContent = "Browser playback unsupported for this codec. Use VLC, MX Player, or Download.";
+                status.textContent = "Browser playback unsupported for this codec or audio track. Try another track or VLC / MX Player.";
             }});
 
             copyBtn.addEventListener("click", async () => {{
@@ -1183,13 +1305,43 @@ async def show_page(unique_id: str, request: Request):
     return HTMLResponse(content=html)
 
 
-# ==================== ZERO-DISK DIRECT RANGE STREAM ====================
+# ==================== ZERO-DISK DIRECT RANGE & AUDIO-SWITCH STREAM ====================
 
 async def stream_response(unique_id: str, request: Request):
     message, _, file_size, original_name, raw_mime, _ = await resolve_media_context(unique_id)
 
-    stream_mime = resolve_mime_type(original_name, raw_mime)
+    audio_param = request.query_params.get("audio")
     force_download = request.query_params.get("download") in {"1", "true", "yes"}
+
+    if audio_param is not None and audio_param != "" and not force_download:
+        try:
+            audio_idx = int(audio_param)
+            if audio_idx < 0:
+                raise ValueError("Negative audio index")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid audio track index")
+
+        if audio_idx > 0 and FFMPEG_BIN:
+            headers = build_stream_headers(
+                unique_id=unique_id,
+                start=0,
+                end=file_size - 1,
+                file_size=file_size,
+                filename=original_name,
+                is_partial=False,
+                force_download=False,
+                live_remux=True,
+            )
+            if request.method == "HEAD":
+                return Response(status_code=200, media_type="video/mp4", headers=headers)
+            return StreamingResponse(
+                ffmpeg_audio_stream_chunks(message, file_size, audio_idx),
+                status_code=200,
+                media_type="video/mp4",
+                headers=headers,
+            )
+
+    stream_mime = resolve_mime_type(original_name, raw_mime)
     if force_download:
         stream_mime = "application/octet-stream"
 
@@ -1255,8 +1407,9 @@ async def health():
         "database": "connected" if db.client else "disconnected",
         "bot": "connected" if bot and bot.is_connected else "disconnected",
         "disk_download": "disabled",
+        "ffmpeg_available": bool(FFMPEG_BIN),
         "chunk_cache_bytes": chunk_cache_bytes,
         "max_chunk_cache_bytes": MAX_CHUNK_CACHE_BYTES,
         "flood_wait_remaining_s": flood_remaining,
-        "streaming": "Serialized Read-Ahead HTTP Range enabled"
+        "streaming": "Serialized Read-Ahead HTTP Range + Live Audio Remux"
     }
