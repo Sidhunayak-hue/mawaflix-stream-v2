@@ -181,8 +181,10 @@ async def progressive_mkv_chunks(message, unique_id: str, original_name: str):
         "-c:v", "copy",
         "-tag:v", "avc1",
         "-c:a", "aac",
-        "-b:a", "192k",
+        "-b:a", "128k",
         "-ac", "2",
+        "-aac_coder", "fast",
+        "-threads", "1",
         # Fragmented MP4 can be consumed before the complete file is known.
         "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
         "-frag_duration", "2000000",
@@ -436,88 +438,176 @@ async def home():
 @app.get("/show/{unique_id}", response_class=HTMLResponse)
 async def show_page(unique_id: str):
     message_id = await db.get_link(unique_id)
-
     if not message_id:
         raise HTTPException(status_code=404, detail="Video not found")
 
+    duration_seconds = None
+    if bot and bot.is_connected:
+        try:
+            stored_message = await bot.get_messages(
+                chat_id=Config.STORAGE_CHANNEL, message_ids=message_id
+            )
+            stored_media = (
+                stored_message.video or stored_message.document or stored_message.audio
+            ) if stored_message and not stored_message.empty else None
+            if stored_media:
+                candidate = getattr(stored_media, "duration", None)
+                if not candidate:
+                    for attribute in (getattr(stored_media, "attributes", None) or []):
+                        candidate = getattr(attribute, "duration", None)
+                        if candidate:
+                            break
+                if candidate and float(candidate) > 0:
+                    duration_seconds = float(candidate)
+        except Exception:
+            logger.exception("Could not read media duration: id=%s", unique_id)
+
+    duration_js = str(duration_seconds) if duration_seconds else "null"
     html = f"""
     <!DOCTYPE html>
     <html lang="en">
     <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>MAWAFLIX STREAM</title>
-        <style>
-            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
-            body {{
-                background: #08080d; color: white; font-family: Arial, sans-serif;
-                min-height: 100vh;
-            }}
-            header {{
-                height: 70px; padding: 0 6%; display: flex; align-items: center;
-                border-bottom: 1px solid #24202f; background: #0d0b13;
-            }}
-            .logo {{ font-size: 25px; font-weight: 900; letter-spacing: 1px; }}
-            .logo span {{ color: #a855f7; }}
-            main {{ width: 90%; max-width: 1050px; margin: 40px auto; }}
-            .player {{
-                width: 100%; background: #000; border: 1px solid #292238;
-                border-radius: 14px; overflow: hidden;
-                box-shadow: 0 15px 60px rgba(0,0,0,.4);
-            }}
-            video {{
-                display: block; width: 100%; max-height: 75vh;
-                aspect-ratio: 16 / 9; background: black;
-            }}
-            .details {{
-                margin-top: 25px; padding: 22px; background: #111019;
-                border: 1px solid #292238; border-radius: 12px;
-            }}
-            .details h2 {{ font-size: 18px; margin-bottom: 10px; }}
-            .description {{ color: #aaa5b5; font-size: 14px; line-height: 1.6; }}
-            .status {{ color: #b77aff; font-size: 14px; margin-top: 10px; }}
-            footer {{ text-align: center; color: #777180; font-size: 13px; padding: 35px 10px; }}
-            @media(max-width: 600px) {{
-                main {{ width: 96%; margin-top: 25px; }}
-                .logo {{ font-size: 21px; }}
-            }}
-        </style>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0">
+      <title>MAWAFLIX STREAM</title>
+      <style>
+        * {{ margin:0; padding:0; box-sizing:border-box; }}
+        body {{ background:#08080d; color:white; font-family:Arial,sans-serif; min-height:100vh; }}
+        header {{ height:70px; padding:0 6%; display:flex; align-items:center; border-bottom:1px solid #24202f; background:#0d0b13; }}
+        .logo {{ font-size:25px; font-weight:900; letter-spacing:1px; }}
+        .logo span {{ color:#a855f7; }}
+        main {{ width:90%; max-width:1050px; margin:40px auto; }}
+        .player {{ width:100%; background:#000; border:1px solid #292238; border-radius:14px; overflow:hidden; box-shadow:0 15px 60px rgba(0,0,0,.4); }}
+        video {{ display:block; width:100%; max-height:75vh; aspect-ratio:16/9; background:black; }}
+        .details {{ margin-top:25px; padding:22px; background:#111019; border:1px solid #292238; border-radius:12px; }}
+        .details h2 {{ font-size:18px; margin-bottom:10px; }}
+        .description {{ color:#aaa5b5; font-size:14px; line-height:1.6; }}
+        .status {{ color:#b77aff; font-size:14px; margin-top:10px; }}
+        footer {{ text-align:center; color:#777180; font-size:13px; padding:35px 10px; }}
+        @media(max-width:600px) {{ main {{ width:96%; margin-top:25px; }} .logo {{ font-size:21px; }} }}
+      </style>
     </head>
     <body>
-        <header>
-            <div class="logo">MAWA<span>FLIX</span></div>
-        </header>
-        <main>
-            <div class="player">
-                <video controls playsinline preload="metadata" controlsList="nodownload">
-                    <source src="/stream/{unique_id}" type="video/mp4">
-                    Your browser does not support HTML5 video.
-                </video>
-            </div>
-            <div class="details">
-                <h2>🎬 MAWAFLIX STREAM</h2>
-                <p class="description">Your video is stored securely in Telegram.</p>
-                <p class="status" id="player-status">✓ Video link verified</p>
-            </div>
-        </main>
-        <footer>Powered by MAWAFLIX STREAM</footer>
-        <script>
-            const video = document.querySelector("video");
-            const status = document.getElementById("player-status");
-            video.addEventListener("waiting", () => {{
-                status.textContent = "⏳ Buffering video...";
+      <header><div class="logo">MAWA<span>FLIX</span></div></header>
+      <main>
+        <div class="player"><video controls playsinline preload="metadata" controlsList="nodownload"></video></div>
+        <div class="details">
+          <h2>🎬 MAWAFLIX STREAM</h2>
+          <p class="description">Your video is stored securely in Telegram.</p>
+          <p class="status" id="player-status">Preparing video stream...</p>
+        </div>
+      </main>
+      <footer>Powered by MAWAFLIX STREAM</footer>
+      <script>
+        const video = document.querySelector("video");
+        const status = document.getElementById("player-status");
+        const streamUrl = "/stream/{unique_id}";
+        const knownDuration = {duration_js};
+        let lastSafeTime = 0;
+        const setStatus = message => status.textContent = message;
+
+        video.addEventListener("waiting", () => setStatus("⏳ Buffering video..."));
+        video.addEventListener("playing", () => setStatus("▶ Playing video"));
+        video.addEventListener("error", () => setStatus("❌ Playback failed. Check the file format or server logs."));
+        video.addEventListener("timeupdate", () => {{
+          for (let i=0; i<video.buffered.length; i++) {{
+            if (video.currentTime >= video.buffered.start(i)-0.25 &&
+                video.currentTime <= video.buffered.end(i)+0.25) {{
+              lastSafeTime = video.currentTime; break;
+            }}
+          }}
+        }});
+        video.addEventListener("seeking", () => {{
+          let available = false;
+          for (let i=0; i<video.buffered.length; i++) {{
+            if (video.currentTime >= video.buffered.start(i) &&
+                video.currentTime <= video.buffered.end(i)) available = true;
+          }}
+          if (!available && video.currentTime > lastSafeTime+1) {{
+            video.currentTime = lastSafeTime;
+            setStatus("ℹ️ You can seek within the part that has already buffered.");
+          }}
+        }});
+
+        async function playWithMSE() {{
+          if (!window.MediaSource || !MediaSource.isTypeSupported("video/mp4"))
+            throw new Error("MSE MP4 unsupported");
+
+          const ms = new MediaSource();
+          video.src = URL.createObjectURL(ms);
+          await new Promise((resolve,reject) => {{
+            ms.addEventListener("sourceopen",resolve,{{once:true}});
+            ms.addEventListener("error",reject,{{once:true}});
+          }});
+          if (knownDuration) ms.duration = knownDuration;
+
+          const response = await fetch(streamUrl);
+          if (!response.ok || !response.body) throw new Error("Stream HTTP "+response.status);
+          const reader = response.body.getReader();
+          let sb = null, pending = new Uint8Array(0);
+
+          function codecFromInit(data) {{
+            const marker = [0x61,0x76,0x63,0x43]; // avcC
+            for (let i=0; i<=data.length-8; i++) {{
+              if (data[i]===marker[0] && data[i+1]===marker[1] &&
+                  data[i+2]===marker[2] && data[i+3]===marker[3]) {{
+                const h = n => n.toString(16).padStart(2,"0");
+                return "avc1."+h(data[i+5])+h(data[i+6])+h(data[i+7]);
+              }}
+            }}
+            return null;
+          }}
+          async function append(data) {{
+            if (!data.length) return;
+            if (sb.updating) await new Promise(r=>sb.addEventListener("updateend",r,{{once:true}}));
+            const done = new Promise((resolve,reject) => {{
+              sb.addEventListener("updateend",resolve,{{once:true}});
+              sb.addEventListener("error",reject,{{once:true}});
             }});
-            video.addEventListener("playing", () => {{
-                status.textContent = "▶ Playing video";
-            }});
-            video.addEventListener("error", () => {{
-                status.textContent = "❌ Playback failed. Check the file format or server logs.";
-            }});
-        </script>
+            sb.appendBuffer(data); await done;
+          }}
+
+          while (true) {{
+            const part = await reader.read();
+            if (part.done) break;
+            if (!sb) {{
+              const joined = new Uint8Array(pending.length+part.value.length);
+              joined.set(pending); joined.set(part.value,pending.length); pending=joined;
+              const avc = codecFromInit(pending);
+              if (!avc) {{
+                if (pending.length > 2*1024*1024) throw new Error("MP4 codec header not found");
+                continue;
+              }}
+              const hasAac = pending.some((value, index) =>
+                value===0x6d && pending[index+1]===0x70 &&
+                pending[index+2]===0x34 && pending[index+3]===0x61
+              );
+              const codecs = avc + (hasAac ? ", mp4a.40.2" : "");
+              const mime = 'video/mp4; codecs="'+codecs+'"';
+              if (!MediaSource.isTypeSupported(mime)) throw new Error("Unsupported codec: "+mime);
+              sb = ms.addSourceBuffer(mime);
+              sb.mode = "segments";
+              await append(pending);
+              pending = new Uint8Array(0);
+            }} else {{
+              await append(part.value);
+            }}
+          }}
+          if (!sb) throw new Error("No MP4 initialization segment");
+          if (sb.updating) await new Promise(r=>sb.addEventListener("updateend",r,{{once:true}}));
+          if (ms.readyState==="open") ms.endOfStream();
+          setStatus("✓ Stream complete");
+        }}
+
+        playWithMSE().catch(error => {{
+          console.warn("MSE playback fallback:",error);
+          setStatus("Trying standard browser playback...");
+          video.src=streamUrl; video.load();
+        }});
+      </script>
     </body>
     </html>
     """
-
     return HTMLResponse(content=html)
 
 
@@ -663,5 +753,5 @@ async def health():
         "database": "connected" if db.client else "disconnected",
         "bot": "connected" if bot and bot.is_connected else "disconnected",
         "ffmpeg": bool(shutil.which("ffmpeg")),
-        "streaming": "MP4 HTTP Range; MKV progressive fragmented MP4"
+        "streaming": "MP4 HTTP Range; MKV progressive fragmented MP4 with duration-aware MSE player"
     }
