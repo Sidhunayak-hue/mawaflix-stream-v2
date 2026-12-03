@@ -433,6 +433,7 @@ def build_stream_headers(
     is_partial: bool,
     force_download: bool = False,
     live_remux: bool = False,
+    duration_seconds: float | None = None,
 ):
     safe_name = os.path.basename(filename).replace('"', "")
     if live_remux:
@@ -453,6 +454,9 @@ def build_stream_headers(
         "ETag": f'"{unique_id}-{file_size}"',
         "X-Accel-Buffering": "no",
     }
+
+    if duration_seconds and duration_seconds > 0:
+        headers["X-Content-Duration"] = f"{duration_seconds:.3f}"
 
     if not live_remux:
         headers["Accept-Ranges"] = "bytes"
@@ -618,8 +622,9 @@ async def resolve_media_context(unique_id: str):
     )
     raw_mime = getattr(media, "mime_type", None)
     is_mkv = Path(original_name).suffix.lower() == ".mkv" or "matroska" in (raw_mime or "").lower()
+    duration_seconds = getattr(media, "duration", None)
 
-    return message, media, file_size, original_name, raw_mime, is_mkv
+    return message, media, file_size, original_name, raw_mime, is_mkv, duration_seconds
 
 
 async def detect_media_tracks(unique_id: str, message, file_size: int, is_mkv: bool) -> dict:
@@ -787,7 +792,7 @@ async def home():
 
 @app.get("/tracks/{unique_id}")
 async def get_tracks(unique_id: str):
-    message, _, file_size, _, _, is_mkv = await resolve_media_context(unique_id)
+    message, _, file_size, _, _, is_mkv, _ = await resolve_media_context(unique_id)
     tracks = await detect_media_tracks(unique_id, message, file_size, is_mkv)
     return JSONResponse(content=tracks)
 
@@ -796,10 +801,11 @@ async def get_tracks(unique_id: str):
 
 @app.get("/show/{unique_id}", response_class=HTMLResponse)
 async def show_page(unique_id: str, request: Request):
-    _, _, file_size, original_name, raw_mime, is_mkv = await resolve_media_context(unique_id)
+    _, _, file_size, original_name, raw_mime, is_mkv, duration_seconds = await resolve_media_context(unique_id)
 
     source_mime = resolve_mime_type(original_name, raw_mime)
     size_gb = f"{file_size / (1024**3):.2f} GiB"
+    known_duration_val = float(duration_seconds) if isinstance(duration_seconds, (int, float)) and duration_seconds > 0 else 0.0
 
     base = (Config.BASE_URL or str(request.base_url)).rstrip("/")
     stream_url = f"{base}/stream/{unique_id}"
@@ -1055,6 +1061,7 @@ async def show_page(unique_id: str, request: Request):
                 <div class="meta-top">
                     <span class="pill">{size_gb}</span>
                     <span class="pill">{escape(source_mime)}</span>
+                    <span class="pill" id="duration-pill">{f"{int(known_duration_val // 60)}m {int(known_duration_val % 60)}s" if known_duration_val > 0 else "Duration: Auto"}</span>
                 </div>
                 <h1 class="filename">{escape(original_name)}</h1>
                 <p class="subtext">Direct zero-disk stream from Telegram. Switch audio language directly in the player or open in VLC / MX Player.</p>
@@ -1102,6 +1109,7 @@ async def show_page(unique_id: str, request: Request):
             const sourceMime = {source_mime!r};
             const video = document.getElementById("video-player");
             const status = document.getElementById("player-status");
+            const durationPill = document.getElementById("duration-pill");
             const copyBtn = document.getElementById("copy-link-btn");
             const vlcBtn = document.getElementById("vlc-btn");
             const mxBtn = document.getElementById("mx-btn");
@@ -1109,16 +1117,37 @@ async def show_page(unique_id: str, request: Request):
             const audioSelect = document.getElementById("audio-select");
             const subtitleSelect = document.getElementById("subtitle-select");
 
+            let knownDuration = {known_duration_val!r};
             let detectedAudioTracks = [];
             let detectedSubtitleTracks = [];
             let inPageAudioSwitch = false;
+
+            function formatDuration(sec) {{
+                if (!Number.isFinite(sec) || sec <= 0) return "";
+                const total = Math.floor(sec);
+                const hrs = Math.floor(total / 3600);
+                const mins = Math.floor((total % 3600) / 60);
+                const rem = total % 60;
+                if (hrs > 0) return `${{hrs}}h ${{mins}}m ${{rem}}s`;
+                return `${{mins}}m ${{rem}}s`;
+            }}
+
+            function updateDurationDisplay() {{
+                if (Number.isFinite(video.duration) && video.duration > 0) {{
+                    knownDuration = video.duration;
+                }}
+                const formatted = formatDuration(knownDuration);
+                if (formatted && durationPill) {{
+                    durationPill.textContent = formatted;
+                }}
+            }}
 
             function setExternalPlayerHighlight(active) {{
                 if (vlcBtn) vlcBtn.classList.toggle("primary", active);
                 if (mxBtn) mxBtn.classList.toggle("primary", active);
             }}
 
-            function applyVideoSrc(url, mime, resumeTime = 0, shouldPlay = false) {{
+            function applyVideoSrc(url, mime, shouldPlay = false) {{
                 const sourceEl = video.querySelector("source");
                 if (sourceEl) {{
                     sourceEl.src = url;
@@ -1127,20 +1156,12 @@ async def show_page(unique_id: str, request: Request):
                 video.src = url;
                 video.load();
 
-                let sought = false;
-                video.addEventListener("canplay", function onCanPlay() {{
-                    video.removeEventListener("canplay", onCanPlay);
-                    if (!sought && resumeTime > 1 && video.seekable && video.seekable.length > 0) {{
-                        const maxSeek = video.seekable.end(video.seekable.length - 1);
-                        if (maxSeek > resumeTime) {{
-                            sought = true;
-                            try {{ video.currentTime = resumeTime; }} catch (_) {{}}
-                        }}
-                    }}
-                    if (shouldPlay) {{
+                if (shouldPlay) {{
+                    video.addEventListener("canplay", function onCanPlay() {{
+                        video.removeEventListener("canplay", onCanPlay);
                         video.play().catch(() => {{}});
-                    }}
-                }});
+                    }});
+                }}
             }}
 
             aspectSelect.addEventListener("change", () => {{
@@ -1234,23 +1255,27 @@ async def show_page(unique_id: str, request: Request):
                 }}
 
                 const idx = Number(audioSelect.value);
-                const resumeTime = Number.isFinite(video.currentTime) ? video.currentTime : 0;
                 const shouldPlay = !video.paused;
+                const totalLabel = formatDuration(knownDuration);
 
                 if (inPageAudioSwitch) {{
-                    const targetUrl = idx === 0
-                        ? baseStreamUrl
-                        : `${{baseStreamUrl}}?audio=${{encodeURIComponent(String(idx))}}`;
-                    const targetMime = idx === 0 ? sourceMime : "video/mp4";
-                    setExternalPlayerHighlight(false);
-                    status.textContent = `Switching stream audio to "${{selectedOpt.textContent}}"...`;
-                    applyVideoSrc(targetUrl, targetMime, resumeTime, shouldPlay);
+                    if (idx === 0) {{
+                        setExternalPlayerHighlight(false);
+                        status.textContent = `Switched back to default stream (${{selectedOpt.textContent}})`;
+                        applyVideoSrc(baseStreamUrl, sourceMime, shouldPlay);
+                    }} else {{
+                        setExternalPlayerHighlight(false);
+                        status.textContent = totalLabel
+                            ? `Switched to "${{selectedOpt.textContent}}" (Total length: ${{totalLabel}})`
+                            : `Switched to "${{selectedOpt.textContent}}"`;
+                        applyVideoSrc(`${{baseStreamUrl}}?audio=${{encodeURIComponent(String(idx))}}`, "video/mp4", shouldPlay);
+                    }}
                 }} else if (idx > 0) {{
                     setExternalPlayerHighlight(true);
                     status.textContent = `Selected "${{selectedOpt.textContent}}" — ffmpeg isn't installed on server; tap "Open in VLC" or "Open in MX Player" to switch audio tracks.`;
                 }} else {{
                     setExternalPlayerHighlight(false);
-                    applyVideoSrc(baseStreamUrl, sourceMime, resumeTime, shouldPlay);
+                    applyVideoSrc(baseStreamUrl, sourceMime, shouldPlay);
                     status.textContent = `Playing default audio track (${{selectedOpt.textContent}})`;
                 }}
             }});
@@ -1280,9 +1305,11 @@ async def show_page(unique_id: str, request: Request):
             }});
 
             video.addEventListener("loadedmetadata", () => {{
+                updateDurationDisplay();
                 renderAudioOptions();
                 renderSubtitleOptions();
             }});
+            video.addEventListener("durationchange", updateDurationDisplay);
             video.addEventListener("waiting", () => {{ status.textContent = "Buffering stream..."; }});
             video.addEventListener("playing", () => {{ status.textContent = "Playing stream"; }});
             video.addEventListener("error", () => {{
@@ -1311,7 +1338,7 @@ async def show_page(unique_id: str, request: Request):
 # ==================== ZERO-DISK DIRECT RANGE & AUDIO-SWITCH STREAM ====================
 
 async def stream_response(unique_id: str, request: Request):
-    message, _, file_size, original_name, raw_mime, _ = await resolve_media_context(unique_id)
+    message, _, file_size, original_name, raw_mime, _, duration_seconds = await resolve_media_context(unique_id)
 
     audio_param = request.query_params.get("audio")
     force_download = request.query_params.get("download") in {"1", "true", "yes"}
@@ -1334,6 +1361,7 @@ async def stream_response(unique_id: str, request: Request):
                 is_partial=False,
                 force_download=False,
                 live_remux=True,
+                duration_seconds=duration_seconds,
             )
             if request.method == "HEAD":
                 return Response(status_code=200, media_type="video/mp4", headers=headers)
@@ -1378,6 +1406,7 @@ async def stream_response(unique_id: str, request: Request):
         filename=original_name,
         is_partial=is_partial,
         force_download=force_download,
+        duration_seconds=duration_seconds,
     )
 
     if request.method == "HEAD":
