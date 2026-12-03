@@ -32,8 +32,7 @@ bot = None
 # Pyrogram/Pyrofork streams Telegram files in chunks of up to 1 MiB.
 TELEGRAM_CHUNK_SIZE = 1024 * 1024
 
-# Fetch 8 MiB (8 chunks) per Telegram call so range requests hit RAM cache instead of
-# hammering bot.stream_media() and disconnecting DC4 media sessions.
+# Fetch 8 MiB (8 chunks) per Telegram call so range requests hit RAM cache
 READAHEAD_CHUNKS = 8
 
 # Session directory only (no media files downloaded to disk)
@@ -41,14 +40,15 @@ SESSION_DIR = Path(tempfile.gettempdir()) / "mawaflix_stream_session"
 SESSION_DIR.mkdir(parents=True, exist_ok=True)
 
 # Bounded LRU cache for 1 MiB Telegram chunks: (chat_id, message_id, chunk_idx) -> bytes
-MAX_CHUNK_CACHE_BYTES = 64 * 1024 * 1024  # 64 MiB default in-memory chunk cache
+MAX_CHUNK_CACHE_BYTES = 64 * 1024 * 1024  # 64 MiB in-memory chunk cache
 chunk_cache: OrderedDict[tuple[int, int, int], bytes] = OrderedDict()
 chunk_cache_bytes = 0
 chunk_cache_lock = asyncio.Lock()
 
-# Critical: serialize bot.stream_media() calls so concurrent HTTP 206 range requests
+# Serialize bot.stream_media() calls so concurrent HTTP 206 range requests
 # never collide on Pyrogram's shared DC4 media session.
 telegram_stream_lock = asyncio.Lock()
+active_prefetch_keys: set[tuple[int, int, int]] = set()
 
 
 def _cleanup_session_dir(directory: Path):
@@ -70,7 +70,7 @@ def _cleanup_session_dir(directory: Path):
         logger.info("Cleaned %s stale session/temp file(s) from %s", removed, directory)
 
 
-# ==================== TELEGRAM CHUNK LRU CACHE ====================
+# ==================== TELEGRAM CHUNK LRU CACHE & PREFETCH ====================
 
 async def _get_cached_chunk(key: tuple[int, int, int]) -> bytes | None:
     async with chunk_cache_lock:
@@ -104,7 +104,6 @@ async def _fetch_chunk_window(message, start_chunk: int, count: int):
     message_id = message.id
 
     async with telegram_stream_lock:
-        # Re-check if the first needed chunk was already populated while waiting for the lock
         if await _get_cached_chunk((chat_id, message_id, start_chunk)) is not None:
             return
 
@@ -119,6 +118,30 @@ async def _fetch_chunk_window(message, start_chunk: int, count: int):
             current_chunk += 1
 
 
+def _schedule_prefetch(message, next_chunk: int, total_chunks: int):
+    """Warm the next read-ahead window in the background without blocking active playback."""
+    if next_chunk >= total_chunks or telegram_stream_lock.locked():
+        return
+
+    key = (message.chat.id, message.id, next_chunk)
+    if key in active_prefetch_keys:
+        return
+
+    count = min(READAHEAD_CHUNKS, total_chunks - next_chunk)
+    active_prefetch_keys.add(key)
+
+    async def _runner():
+        try:
+            if await _get_cached_chunk(key) is None:
+                await _fetch_chunk_window(message, next_chunk, count)
+        except Exception:
+            logger.debug("Background prefetch skipped for chunk %s", next_chunk)
+        finally:
+            active_prefetch_keys.discard(key)
+
+    asyncio.create_task(_runner())
+
+
 # ==================== MIME HELPERS ====================
 
 def resolve_mime_type(filename: str, telegram_mime: str | None = None) -> str:
@@ -131,7 +154,7 @@ def resolve_mime_type(filename: str, telegram_mime: str | None = None) -> str:
     return guessed or "application/octet-stream"
 
 
-# ==================== HTTP RANGE HELPERS ====================
+# ==================== HTTP RANGE & CLOUD CDN HELPERS ====================
 
 def parse_range_header(range_header: str, file_size: int):
     """Return (start, end) for a single HTTP byte range, or None."""
@@ -165,20 +188,42 @@ def parse_range_header(range_header: str, file_size: int):
     return start, end
 
 
-def range_headers(start: int, end: int, file_size: int, filename: str, force_download: bool = False):
+def build_stream_headers(
+    unique_id: str,
+    start: int,
+    end: int,
+    file_size: int,
+    filename: str,
+    is_partial: bool,
+    force_download: bool = False,
+):
     safe_name = os.path.basename(filename).replace('"', "")
     disposition = "attachment" if force_download else "inline"
-    return {
+
+    # Enable CDN edge caching (e.g., Cloudflare) for immutable media byte ranges
+    cache_control = (
+        "private, no-store"
+        if force_download
+        else "public, max-age=86400, s-maxage=604800, immutable"
+    )
+
+    headers = {
         "Accept-Ranges": "bytes",
         "Content-Length": str(end - start + 1),
-        "Content-Range": f"bytes {start}-{end}/{file_size}",
         "Content-Disposition": f'{disposition}; filename="{safe_name}"',
-        "Cache-Control": "no-store",
+        "Cache-Control": cache_control,
+        "ETag": f'"{unique_id}-{file_size}"',
+        "X-Accel-Buffering": "no",
     }
+
+    if is_partial:
+        headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+
+    return headers
 
 
 async def telegram_range_chunks(message, start: int, end: int, file_size: int):
-    """Yield the requested byte interval using serialized read-ahead windows in RAM."""
+    """Yield the requested byte interval using serialized read-ahead windows + background prefetch."""
     first_chunk = start // TELEGRAM_CHUNK_SIZE
     last_chunk = end // TELEGRAM_CHUNK_SIZE
     total_chunks = (file_size + TELEGRAM_CHUNK_SIZE - 1) // TELEGRAM_CHUNK_SIZE
@@ -194,9 +239,12 @@ async def telegram_range_chunks(message, start: int, end: int, file_size: int):
         cached = await _get_cached_chunk((chat_id, message_id, idx))
         if cached is None:
             window_end = min(last_chunk, idx + READAHEAD_CHUNKS - 1, total_chunks - 1)
-            fetch_count = window_end - idx + 1
+            # Always pull a full READAHEAD_CHUNKS block when possible to maximize cache hits
+            fetch_count = min(READAHEAD_CHUNKS, total_chunks - idx)
             await _fetch_chunk_window(message, idx, fetch_count)
             cached = await _get_cached_chunk((chat_id, message_id, idx))
+            # Trigger background prefetch for the next window right after this block
+            _schedule_prefetch(message, idx + fetch_count, total_chunks)
 
         if cached is None:
             break
@@ -417,9 +465,9 @@ async def show_page(unique_id: str, request: Request):
     mkv_banner = ""
     if is_mkv:
         mkv_banner = (
-            '<p class="mkv-tip">⚠️ MKV or non-browser codecs (like HEVC/AC3/DTS) may not play '
+            '<p class="mkv-note">⚠️ MKV or non-browser codecs (HEVC/AC3/DTS) may not play '
             "in all web browsers. Use <strong>Open in VLC</strong>, <strong>Open in MX Player</strong>, "
-            "or <strong>Download</strong> for best playback.</p>"
+            "or <strong>Download File</strong> for best playback.</p>"
         )
 
     html = f"""
@@ -428,93 +476,215 @@ async def show_page(unique_id: str, request: Request):
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>MAWAFLIX STREAM - {escape(original_name)}</title>
+        <title>TM MAWA FLIX - {escape(original_name)}</title>
         <style>
+            :root {{
+                --bg: #07070a;
+                --surface: #111116;
+                --surface-2: #181820;
+                --border: #262632;
+                --text: #f5f5f7;
+                --muted: #9c9ca8;
+                --gold: #eab308;
+                --gold-bright: #facc15;
+                --gold-ink: #09090b;
+            }}
             * {{ margin: 0; padding: 0; box-sizing: border-box; }}
             body {{
-                background: #08080d; color: white; font-family: Arial, sans-serif;
+                background: radial-gradient(circle at top, #17140b 0%, var(--bg) 42%);
+                color: var(--text);
+                font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
                 min-height: 100vh;
             }}
-            header {{
-                height: 70px; padding: 0 6%; display: flex; align-items: center;
-                border-bottom: 1px solid #24202f; background: #0d0b13;
+            .topbar {{
+                position: sticky;
+                top: 0;
+                z-index: 10;
+                height: 64px;
+                padding: 0 20px;
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                background: rgba(7, 7, 10, 0.88);
+                backdrop-filter: blur(10px);
+                border-bottom: 1px solid var(--border);
             }}
-            .logo {{ font-size: 25px; font-weight: 900; letter-spacing: 1px; }}
-            .logo span {{ color: #a855f7; }}
-            main {{ width: 90%; max-width: 1050px; margin: 40px auto; }}
-            .player {{
-                width: 100%; background: #000; border: 1px solid #292238;
-                border-radius: 14px; overflow: hidden;
-                box-shadow: 0 15px 60px rgba(0,0,0,.4);
+            .brand {{
+                font-size: 20px;
+                font-weight: 900;
+                letter-spacing: 0.06em;
+                color: var(--text);
+            }}
+            .brand span {{ color: var(--gold-bright); }}
+            .badge {{
+                font-size: 11px;
+                font-weight: 700;
+                letter-spacing: 0.05em;
+                color: var(--gold-bright);
+                background: rgba(234, 179, 8, 0.12);
+                border: 1px solid rgba(234, 179, 8, 0.35);
+                padding: 5px 10px;
+                border-radius: 999px;
+            }}
+            .container {{
+                width: 100%;
+                max-width: 1120px;
+                margin: 0 auto;
+                padding: 16px;
+            }}
+            .player-wrap {{
+                background: #000;
+                border: 1px solid var(--border);
+                border-radius: 14px;
+                overflow: hidden;
+                box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
             }}
             video {{
-                display: block; width: 100%; max-height: 75vh;
-                aspect-ratio: 16 / 9; background: black;
+                display: block;
+                width: 100%;
+                aspect-ratio: 16 / 9;
+                max-height: 74vh;
+                background: #000;
             }}
-            .details {{
-                margin-top: 25px; padding: 22px; background: #111019;
-                border: 1px solid #292238; border-radius: 12px;
+            .meta-card {{
+                margin-top: 16px;
+                padding: 18px;
+                background: var(--surface);
+                border: 1px solid var(--border);
+                border-radius: 14px;
             }}
-            .details h2 {{ font-size: 18px; margin-bottom: 10px; }}
-            .description {{ color: #aaa5b5; font-size: 14px; line-height: 1.6; }}
-            .mkv-tip {{
-                color: #facc15; font-size: 13px; line-height: 1.5;
-                margin-top: 10px; padding: 10px 12px;
-                background: rgba(250, 204, 21, 0.08); border-radius: 8px;
+            .meta-top {{
+                display: flex;
+                flex-wrap: wrap;
+                align-items: center;
+                gap: 8px;
+                margin-bottom: 10px;
+            }}
+            .pill {{
+                font-size: 12px;
+                font-weight: 700;
+                padding: 4px 10px;
+                border-radius: 6px;
+                background: var(--surface-2);
+                color: var(--gold-bright);
+                border: 1px solid var(--border);
+            }}
+            .filename {{
+                font-size: 16px;
+                font-weight: 700;
+                line-height: 1.4;
+                word-break: break-word;
+            }}
+            .subtext {{
+                margin-top: 6px;
+                font-size: 13px;
+                color: var(--muted);
+                line-height: 1.5;
+            }}
+            .mkv-note {{
+                margin-top: 12px;
+                padding: 10px 12px;
+                border-radius: 10px;
+                font-size: 13px;
+                line-height: 1.5;
+                color: var(--gold-bright);
+                background: rgba(234, 179, 8, 0.09);
+                border: 1px solid rgba(234, 179, 8, 0.28);
             }}
             .actions {{
-                display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px;
+                display: grid;
+                grid-template-columns: 1fr;
+                gap: 10px;
+                margin-top: 16px;
             }}
             .btn {{
-                display: inline-block; padding: 10px 16px; border-radius: 8px;
-                text-decoration: none; font-size: 13px; font-weight: bold;
-                background: #1d192b; color: #fff; border: 1px solid #3a3154;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                gap: 8px;
+                padding: 12px 16px;
+                border-radius: 10px;
+                font-size: 14px;
+                font-weight: 700;
+                text-decoration: none;
+                cursor: pointer;
+                border: 1px solid var(--border);
+                background: var(--surface-2);
+                color: var(--text);
+                transition: transform 0.12s ease, border-color 0.15s ease, background 0.15s ease;
             }}
-            .btn.primary {{ background: #9333ea; border-color: #a855f7; }}
-            .btn:hover {{ opacity: 0.9; }}
-            .status {{ color: #b77aff; font-size: 14px; margin-top: 14px; }}
-            footer {{ text-align: center; color: #777180; font-size: 13px; padding: 35px 10px; }}
-            @media(max-width: 600px) {{
-                main {{ width: 96%; margin-top: 25px; }}
-                .logo {{ font-size: 21px; }}
+            .btn:hover {{ border-color: var(--gold); }}
+            .btn.primary {{
+                background: var(--gold);
+                color: var(--gold-ink);
+                border-color: var(--gold-bright);
+            }}
+            .btn.primary:hover {{ background: var(--gold-bright); }}
+            .status-bar {{
+                margin-top: 14px;
+                font-size: 13px;
+                font-weight: 600;
+                color: var(--gold-bright);
+            }}
+            footer {{
+                text-align: center;
+                color: var(--muted);
+                font-size: 12px;
+                padding: 28px 16px 36px;
+            }}
+            @media (min-width: 640px) {{
+                .container {{ padding: 24px 20px; }}
+                .actions {{ grid-template-columns: repeat(4, 1fr); }}
             }}
         </style>
     </head>
     <body>
-        <header>
-            <div class="logo">MAWA<span>FLIX</span></div>
+        <header class="topbar">
+            <div class="brand">TM MAWA <span>FLIX</span></div>
+            <span class="badge">HIGH-SPEED CLOUD STREAM</span>
         </header>
-        <main>
-            <div class="player">
+        <main class="container">
+            <section class="player-wrap">
                 <video id="video-player" controls playsinline preload="metadata">
                     <source src="/stream/{quote(unique_id)}" type="{escape(source_mime)}">
                     Your browser does not support HTML5 video.
                 </video>
-            </div>
-            <div class="details">
-                <h2>🎬 MAWAFLIX STREAM</h2>
-                <p class="description">File: {escape(original_name)} ({size_gb}) — streamed directly from Telegram without saving to disk.</p>
+            </section>
+            <section class="meta-card">
+                <div class="meta-top">
+                    <span class="pill">{size_gb}</span>
+                    <span class="pill">{escape(source_mime)}</span>
+                </div>
+                <h1 class="filename">{escape(original_name)}</h1>
+                <p class="subtext">High-speed zero-disk cloud stream with edge-ready range caching and read-ahead prefetching.</p>
                 {mkv_banner}
                 <div class="actions">
-                    <a class="btn primary" href="{escape(download_url)}">⬇ Download File</a>
-                    <a class="btn" href="{escape(vlc_url)}">▶ Open in VLC</a>
-                    <a class="btn" href="{escape(mx_intent_url)}">▶ Open in MX Player</a>
+                    <a class="btn primary" href="{escape(download_url)}">Download File</a>
+                    <a class="btn" href="{escape(vlc_url)}">Open in VLC</a>
+                    <a class="btn" href="{escape(mx_intent_url)}">Open in MX Player</a>
+                    <button type="button" class="btn" id="copy-link-btn">Copy Watch Link</button>
                 </div>
-                <p class="status" id="player-status">✓ Direct range streaming ready</p>
-            </div>
+                <p class="status-bar" id="player-status">Ready for high-speed playback</p>
+            </section>
         </main>
-        <footer>Powered by MAWAFLIX STREAM</footer>
+        <footer>TM MAWA FLIX STREAM</footer>
         <script>
             const video = document.getElementById("video-player");
             const status = document.getElementById("player-status");
-            video.addEventListener("waiting", () => {{
-                status.textContent = "⏳ Buffering video...";
-            }});
-            video.addEventListener("playing", () => {{
-                status.textContent = "▶️ Playing video";
-            }});
+            const copyBtn = document.getElementById("copy-link-btn");
+            video.addEventListener("waiting", () => {{ status.textContent = "Buffering stream..."; }});
+            video.addEventListener("playing", () => {{ status.textContent = "Playing stream"; }});
             video.addEventListener("error", () => {{
-                status.textContent = "❌ Browser playback failed. Try Open in VLC, Open in MX Player, or Download.";
+                status.textContent = "Browser playback unsupported for this codec. Use VLC, MX Player, or Download.";
+            }});
+            copyBtn.addEventListener("click", async () => {{
+                try {{
+                    await navigator.clipboard.writeText(window.location.href);
+                    copyBtn.textContent = "Link Copied";
+                    setTimeout(() => {{ copyBtn.textContent = "Copy Watch Link"; }}, 1800);
+                }} catch (_) {{
+                    status.textContent = "Copy URL from browser address bar.";
+                }}
             }});
         </script>
     </body>
@@ -524,7 +694,7 @@ async def show_page(unique_id: str, request: Request):
     return HTMLResponse(content=html)
 
 
-# ==================== ZERO-DISK DIRECT RANGE STREAM ====================
+# ==================== ZERO-DISK HIGH-SPEED RANGE STREAM ====================
 
 async def stream_response(unique_id: str, request: Request):
     message, _, file_size, original_name, raw_mime, _ = await resolve_media_context(unique_id)
@@ -550,11 +720,21 @@ async def stream_response(unique_id: str, request: Request):
     if selected_range is None:
         start, end = 0, file_size - 1
         status_code = 200
+        is_partial = False
     else:
         start, end = selected_range
         status_code = 206
+        is_partial = True
 
-    headers = range_headers(start, end, file_size, original_name, force_download=force_download)
+    headers = build_stream_headers(
+        unique_id=unique_id,
+        start=start,
+        end=end,
+        file_size=file_size,
+        filename=original_name,
+        is_partial=is_partial,
+        force_download=force_download,
+    )
 
     if request.method == "HEAD":
         return Response(
@@ -562,11 +742,6 @@ async def stream_response(unique_id: str, request: Request):
             media_type=stream_mime,
             headers=headers
         )
-
-    logger.debug(
-        "Streaming %s (%s) [zero-disk]: bytes %s-%s of %s (status %s)",
-        unique_id, stream_mime, start, end, file_size, status_code
-    )
 
     return StreamingResponse(
         telegram_range_chunks(message, start, end, file_size),
@@ -592,5 +767,5 @@ async def health():
         "disk_download": "disabled",
         "chunk_cache_bytes": chunk_cache_bytes,
         "max_chunk_cache_bytes": MAX_CHUNK_CACHE_BYTES,
-        "streaming": "Serialized Read-Ahead HTTP Range enabled"
+        "streaming": "High-Speed Cloud Range + Prefetch enabled"
     }
