@@ -2,7 +2,6 @@ import asyncio
 import logging
 import mimetypes
 import os
-import shutil
 import tempfile
 import uuid
 from collections import OrderedDict
@@ -29,10 +28,13 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 bot = None
-FFMPEG_BIN = shutil.which("ffmpeg")
 
 # Pyrogram/Pyrofork streams Telegram files in chunks of up to 1 MiB.
 TELEGRAM_CHUNK_SIZE = 1024 * 1024
+
+# Fetch 8 MiB (8 chunks) per Telegram call so range requests hit RAM cache instead of
+# hammering bot.stream_media() and disconnecting DC4 media sessions.
+READAHEAD_CHUNKS = 8
 
 # Session directory only (no media files downloaded to disk)
 SESSION_DIR = Path(tempfile.gettempdir()) / "mawaflix_stream_session"
@@ -44,9 +46,9 @@ chunk_cache: OrderedDict[tuple[int, int, int], bytes] = OrderedDict()
 chunk_cache_bytes = 0
 chunk_cache_lock = asyncio.Lock()
 
-# Single-worker protection: at most 1 live ffmpeg time-seek stream at a time
-SEEK_FFMPEG_SEMAPHORE = asyncio.Semaphore(1)
-MAX_SEEK_WINDOW_SECONDS = 1800  # 30-minute window per seek to keep memory & CPU bounded
+# Critical: serialize bot.stream_media() calls so concurrent HTTP 206 range requests
+# never collide on Pyrogram's shared DC4 media session.
+telegram_stream_lock = asyncio.Lock()
 
 
 def _cleanup_session_dir(directory: Path):
@@ -94,6 +96,27 @@ async def _put_cached_chunk(key: tuple[int, int, int], data: bytes):
         while chunk_cache_bytes > MAX_CHUNK_CACHE_BYTES and chunk_cache:
             _, evicted = chunk_cache.popitem(last=False)
             chunk_cache_bytes -= len(evicted)
+
+
+async def _fetch_chunk_window(message, start_chunk: int, count: int):
+    """Fetch a window of 1 MiB chunks under telegram_stream_lock and store in RAM LRU cache."""
+    chat_id = message.chat.id
+    message_id = message.id
+
+    async with telegram_stream_lock:
+        # Re-check if the first needed chunk was already populated while waiting for the lock
+        if await _get_cached_chunk((chat_id, message_id, start_chunk)) is not None:
+            return
+
+        current_chunk = start_chunk
+        async for chunk in bot.stream_media(
+            message,
+            offset=start_chunk,
+            limit=count
+        ):
+            if chunk:
+                await _put_cached_chunk((chat_id, message_id, current_chunk), chunk)
+            current_chunk += 1
 
 
 # ==================== MIME HELPERS ====================
@@ -154,83 +177,45 @@ def range_headers(start: int, end: int, file_size: int, filename: str, force_dow
     }
 
 
-async def telegram_range_chunks(message, start: int, end: int):
-    """Yield only the requested byte interval from Telegram without saving to disk."""
+async def telegram_range_chunks(message, start: int, end: int, file_size: int):
+    """Yield the requested byte interval using serialized read-ahead windows in RAM."""
     first_chunk = start // TELEGRAM_CHUNK_SIZE
     last_chunk = end // TELEGRAM_CHUNK_SIZE
+    total_chunks = (file_size + TELEGRAM_CHUNK_SIZE - 1) // TELEGRAM_CHUNK_SIZE
 
     chat_id = message.chat.id
     message_id = message.id
 
     sent = 0
     expected = end - start + 1
-    missing_indices: list[int] = []
 
-    for idx in range(first_chunk, last_chunk + 1):
+    idx = first_chunk
+    while idx <= last_chunk and sent < expected:
         cached = await _get_cached_chunk((chat_id, message_id, idx))
-        if cached is not None:
-            chunk_start = idx * TELEGRAM_CHUNK_SIZE
-            chunk_end = chunk_start + len(cached) - 1
-            wanted_start = max(start, chunk_start)
-            wanted_end = min(end, chunk_end)
-            if wanted_start <= wanted_end:
-                piece = cached[
-                    wanted_start - chunk_start:
-                    wanted_end - chunk_start + 1
-                ]
-                if piece:
-                    sent += len(piece)
-                    yield piece
-            if sent >= expected:
-                return
-        else:
-            missing_indices.append(idx)
+        if cached is None:
+            window_end = min(last_chunk, idx + READAHEAD_CHUNKS - 1, total_chunks - 1)
+            fetch_count = window_end - idx + 1
+            await _fetch_chunk_window(message, idx, fetch_count)
+            cached = await _get_cached_chunk((chat_id, message_id, idx))
 
-    if missing_indices:
-        run_start = missing_indices[0]
-        prev_idx = missing_indices[0]
-        runs: list[tuple[int, int]] = []
+        if cached is None:
+            break
 
-        for idx in missing_indices[1:]:
-            if idx == prev_idx + 1:
-                prev_idx = idx
-            else:
-                runs.append((run_start, prev_idx - run_start + 1))
-                run_start = idx
-                prev_idx = idx
-        runs.append((run_start, prev_idx - run_start + 1))
+        chunk_start = idx * TELEGRAM_CHUNK_SIZE
+        chunk_end = chunk_start + len(cached) - 1
+        wanted_start = max(start, chunk_start)
+        wanted_end = min(end, chunk_end)
 
-        for offset, limit in runs:
-            current_chunk = offset
-            async for chunk in bot.stream_media(
-                message,
-                offset=offset,
-                limit=limit
-            ):
-                if chunk:
-                    await _put_cached_chunk((chat_id, message_id, current_chunk), chunk)
+        if wanted_start <= wanted_end:
+            piece = cached[
+                wanted_start - chunk_start:
+                wanted_end - chunk_start + 1
+            ]
+            if piece:
+                sent += len(piece)
+                yield piece
 
-                chunk_start = current_chunk * TELEGRAM_CHUNK_SIZE
-                chunk_end = chunk_start + len(chunk) - 1
-                current_chunk += 1
-
-                wanted_start = max(start, chunk_start)
-                wanted_end = min(end, chunk_end)
-
-                if wanted_start <= wanted_end:
-                    piece = chunk[
-                        wanted_start - chunk_start:
-                        wanted_end - chunk_start + 1
-                    ]
-                    if piece:
-                        sent += len(piece)
-                        yield piece
-
-                if sent >= expected:
-                    break
-
-            if sent >= expected:
-                break
+        idx += 1
 
     if sent != expected:
         logger.warning(
@@ -238,87 +223,6 @@ async def telegram_range_chunks(message, start: int, end: int):
             sent,
             expected
         )
-
-
-# ==================== ZERO-DISK TIMESTAMP SEEK STREAM ====================
-
-async def timestamp_seek_stream(message, file_size: int, start_seconds: int):
-    """Stream a fragmented MP4 window starting near start_seconds with zero disk writes."""
-    if not FFMPEG_BIN:
-        raise HTTPException(
-            status_code=503,
-            detail="Timestamp seeking requires ffmpeg on the server"
-        )
-
-    if SEEK_FFMPEG_SEMAPHORE.locked():
-        raise HTTPException(
-            status_code=429,
-            detail="Server is busy processing another time-skip. Please retry or use Download."
-        )
-
-    async with SEEK_FFMPEG_SEMAPHORE:
-        cmd = [
-            FFMPEG_BIN,
-            "-loglevel", "error",
-            "-ss", str(start_seconds),
-            "-i", "pipe:0",
-            "-t", str(MAX_SEEK_WINDOW_SECONDS),
-            "-map", "0:v:0?",
-            "-map", "0:a:0?",
-            "-c:v", "libx264",
-            "-preset", "ultrafast",
-            "-crf", "24",
-            "-c:a", "aac",
-            "-b:a", "128k",
-            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-            "-f", "mp4",
-            "pipe:1",
-        ]
-
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-
-        async def _feed_stdin():
-            try:
-                async for piece in telegram_range_chunks(message, 0, file_size - 1):
-                    if proc.stdin is None:
-                        break
-                    proc.stdin.write(piece)
-                    await proc.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError, asyncio.CancelledError):
-                pass
-            except Exception:
-                logger.exception("Error feeding Telegram stream to ffmpeg")
-            finally:
-                if proc.stdin and not proc.stdin.is_closing():
-                    try:
-                        proc.stdin.close()
-                    except Exception:
-                        pass
-
-        feeder_task = asyncio.create_task(_feed_stdin())
-
-        try:
-            assert proc.stdout is not None
-            while True:
-                out_chunk = await proc.stdout.read(65536)
-                if not out_chunk:
-                    break
-                yield out_chunk
-        finally:
-            feeder_task.cancel()
-            try:
-                await feeder_task
-            except asyncio.CancelledError:
-                pass
-
-            if proc.returncode is None:
-                proc.kill()
-            await proc.wait()
 
 
 # ==================== MEDIA RESOLUTION HELPER ====================
@@ -514,8 +418,8 @@ async def show_page(unique_id: str, request: Request):
     if is_mkv:
         mkv_banner = (
             '<p class="mkv-tip">⚠️ MKV or non-browser codecs (like HEVC/AC3/DTS) may not play '
-            "in all web browsers. Use <strong>Time Skip</strong> below for clean timestamp jumping "
-            "or <strong>Download</strong> for full local control.</p>"
+            "in all web browsers. Use <strong>Open in VLC</strong>, <strong>Open in MX Player</strong>, "
+            "or <strong>Download</strong> for best playback.</p>"
         )
 
     html = f"""
@@ -558,20 +462,6 @@ async def show_page(unique_id: str, request: Request):
                 margin-top: 10px; padding: 10px 12px;
                 background: rgba(250, 204, 21, 0.08); border-radius: 8px;
             }}
-            .seek-bar {{
-                display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
-                margin-top: 14px; padding-top: 14px; border-top: 1px solid #24202f;
-            }}
-            .seek-label {{ font-size: 13px; color: #d8b4fe; font-weight: bold; margin-right: 4px; }}
-            .seek-btn {{
-                padding: 7px 11px; border-radius: 7px; border: 1px solid #3a3154;
-                background: #1a1627; color: #fff; font-size: 12px; cursor: pointer;
-            }}
-            .seek-btn.active {{ background: #9333ea; border-color: #c084fc; }}
-            .seek-input {{
-                width: 90px; padding: 7px 9px; border-radius: 7px;
-                border: 1px solid #3a3154; background: #0b0912; color: #fff; font-size: 12px;
-            }}
             .actions {{
                 display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px;
             }}
@@ -597,7 +487,7 @@ async def show_page(unique_id: str, request: Request):
         <main>
             <div class="player">
                 <video id="video-player" controls playsinline preload="metadata">
-                    <source id="video-source" src="/stream/{quote(unique_id)}" type="{escape(source_mime)}">
+                    <source src="/stream/{quote(unique_id)}" type="{escape(source_mime)}">
                     Your browser does not support HTML5 video.
                 </video>
             </div>
@@ -605,17 +495,6 @@ async def show_page(unique_id: str, request: Request):
                 <h2>🎬 MAWAFLIX STREAM</h2>
                 <p class="description">File: {escape(original_name)} ({size_gb}) — streamed directly from Telegram without saving to disk.</p>
                 {mkv_banner}
-                <div class="seek-bar">
-                    <span class="seek-label">⏱ Time Skip:</span>
-                    <button type="button" class="seek-btn active" data-sec="0">Start (0s)</button>
-                    <button type="button" class="seek-btn" data-sec="300">5m</button>
-                    <button type="button" class="seek-btn" data-sec="900">15m</button>
-                    <button type="button" class="seek-btn" data-sec="1800">30m</button>
-                    <button type="button" class="seek-btn" data-sec="2700">45m</button>
-                    <button type="button" class="seek-btn" data-sec="3600">60m</button>
-                    <input type="number" id="custom-sec" class="seek-input" min="0" placeholder="Sec (e.g. 600)">
-                    <button type="button" class="seek-btn" id="custom-go">Jump</button>
-                </div>
                 <div class="actions">
                     <a class="btn primary" href="{escape(download_url)}">⬇ Download File</a>
                     <a class="btn" href="{escape(vlc_url)}">▶ Open in VLC</a>
@@ -626,42 +505,8 @@ async def show_page(unique_id: str, request: Request):
         </main>
         <footer>Powered by MAWAFLIX STREAM</footer>
         <script>
-            const uniqueId = "{quote(unique_id)}";
-            const baseSourceMime = "{escape(source_mime)}";
             const video = document.getElementById("video-player");
-            const source = document.getElementById("video-source");
             const status = document.getElementById("player-status");
-            const buttons = document.querySelectorAll(".seek-btn[data-sec]");
-            const customInput = document.getElementById("custom-sec");
-            const customGo = document.getElementById("custom-go");
-
-            function jumpToSeconds(sec) {{
-                const clamped = Math.max(0, Math.floor(Number(sec) || 0));
-                buttons.forEach(btn => {{
-                    btn.classList.toggle("active", Number(btn.dataset.sec) === clamped);
-                }});
-                if (clamped === 0) {{
-                    source.src = `/stream/${{uniqueId}}`;
-                    source.type = baseSourceMime;
-                    status.textContent = "✓ Switched to direct range stream (0s)";
-                }} else {{
-                    source.src = `/stream/${{uniqueId}}?t=${{clamped}}`;
-                    source.type = "video/mp4";
-                    status.textContent = `⏳ Seeking smoothly to ${{clamped}}s...`;
-                }}
-                video.load();
-                video.play().catch(() => {{}});
-            }}
-
-            buttons.forEach(btn => {{
-                btn.addEventListener("click", () => jumpToSeconds(btn.dataset.sec));
-            }});
-
-            customGo.addEventListener("click", () => jumpToSeconds(customInput.value));
-            customInput.addEventListener("keydown", (e) => {{
-                if (e.key === "Enter") jumpToSeconds(customInput.value);
-            }});
-
             video.addEventListener("waiting", () => {{
                 status.textContent = "⏳ Buffering video...";
             }});
@@ -669,7 +514,7 @@ async def show_page(unique_id: str, request: Request):
                 status.textContent = "▶️ Playing video";
             }});
             video.addEventListener("error", () => {{
-                status.textContent = "❌ Playback failed or server seek slot busy. Try Download or VLC.";
+                status.textContent = "❌ Browser playback failed. Try Open in VLC, Open in MX Player, or Download.";
             }});
         </script>
     </body>
@@ -679,31 +524,10 @@ async def show_page(unique_id: str, request: Request):
     return HTMLResponse(content=html)
 
 
-# ==================== ZERO-DISK DIRECT RANGE & TIMESTAMP STREAM ====================
+# ==================== ZERO-DISK DIRECT RANGE STREAM ====================
 
 async def stream_response(unique_id: str, request: Request):
     message, _, file_size, original_name, raw_mime, _ = await resolve_media_context(unique_id)
-
-    t_param = request.query_params.get("t")
-    if t_param is not None and t_param != "":
-        try:
-            start_seconds = int(t_param)
-            if start_seconds < 0:
-                raise ValueError("Negative timestamp")
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid timestamp parameter 't'")
-
-        if start_seconds > 0:
-            safe_name = os.path.basename(original_name).replace('"', "")
-            return StreamingResponse(
-                timestamp_seek_stream(message, file_size, start_seconds),
-                status_code=200,
-                media_type="video/mp4",
-                headers={
-                    "Content-Disposition": f'inline; filename="{safe_name}.mp4"',
-                    "Cache-Control": "no-store",
-                },
-            )
 
     stream_mime = resolve_mime_type(original_name, raw_mime)
     force_download = request.query_params.get("download") in {"1", "true", "yes"}
@@ -745,7 +569,7 @@ async def stream_response(unique_id: str, request: Request):
     )
 
     return StreamingResponse(
-        telegram_range_chunks(message, start, end),
+        telegram_range_chunks(message, start, end, file_size),
         status_code=status_code,
         media_type=stream_mime,
         headers=headers
@@ -766,8 +590,7 @@ async def health():
         "database": "connected" if db.client else "disconnected",
         "bot": "connected" if bot and bot.is_connected else "disconnected",
         "disk_download": "disabled",
-        "ffmpeg_available": bool(FFMPEG_BIN),
         "chunk_cache_bytes": chunk_cache_bytes,
         "max_chunk_cache_bytes": MAX_CHUNK_CACHE_BYTES,
-        "streaming": "HTTP Range + Timestamp Seek enabled"
+        "streaming": "Serialized Read-Ahead HTTP Range enabled"
     }
