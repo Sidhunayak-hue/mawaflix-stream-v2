@@ -4,6 +4,7 @@ import os
 import shutil
 import time
 import uuid
+import tempfile
 
 from pathlib import Path
 from contextlib import asynccontextmanager
@@ -742,6 +743,33 @@ async def stream_response(unique_id: str, request: Request):
 @app.api_route("/stream/{unique_id}", methods=["GET", "HEAD"])
 async def stream_video(unique_id: str, request: Request):
     return await stream_response(unique_id, request)
+
+
+# ==================== TEMPORARY STORAGE CHECK ====================
+
+@app.get("/storage-check")
+async def storage_check(required_gb: float = 0.0):
+    """Report current temporary disk space without changing any files."""
+    if required_gb < 0:
+        raise HTTPException(status_code=400, detail="required_gb cannot be negative")
+
+    storage_path = tempfile.gettempdir()
+    usage = shutil.disk_usage(storage_path)
+    required_bytes = int(required_gb * (1024 ** 3))
+    enough_space = usage.free >= required_bytes
+
+    return {
+        "status": "enough_space" if enough_space else "insufficient_space",
+        "path": storage_path,
+        "total_bytes": usage.total,
+        "used_bytes": usage.used,
+        "free_bytes": usage.free,
+        "total_gb": round(usage.total / (1024 ** 3), 2),
+        "used_gb": round(usage.used / (1024 ** 3), 2),
+        "free_gb": round(usage.free / (1024 ** 3), 2),
+        "required_gb": required_gb,
+        "enough_space": enough_space
+    }
 
 
 # ==================== HEALTH CHECK ====================
