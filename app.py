@@ -519,6 +519,7 @@ async def ffmpeg_audio_stream_chunks(message, file_size: int, audio_idx: int):
     cmd = [
         FFMPEG_BIN,
         "-loglevel", "error",
+        "-fflags", "+genpts",
         "-i", "pipe:0",
         "-map", "0:v:0",
         "-map", f"0:a:{audio_idx}?",
@@ -1126,18 +1127,20 @@ async def show_page(unique_id: str, request: Request):
                 video.src = url;
                 video.load();
 
-                if (resumeTime > 0.5) {{
-                    video.addEventListener("loadedmetadata", function onMeta() {{
-                        video.removeEventListener("loadedmetadata", onMeta);
-                        try {{ video.currentTime = resumeTime; }} catch (_) {{}}
-                        if (shouldPlay) video.play().catch(() => {{}});
-                    }});
-                }} else if (shouldPlay) {{
-                    video.addEventListener("canplay", function onCanPlay() {{
-                        video.removeEventListener("canplay", onCanPlay);
+                let sought = false;
+                video.addEventListener("canplay", function onCanPlay() {{
+                    video.removeEventListener("canplay", onCanPlay);
+                    if (!sought && resumeTime > 1 && video.seekable && video.seekable.length > 0) {{
+                        const maxSeek = video.seekable.end(video.seekable.length - 1);
+                        if (maxSeek > resumeTime) {{
+                            sought = true;
+                            try {{ video.currentTime = resumeTime; }} catch (_) {{}}
+                        }}
+                    }}
+                    if (shouldPlay) {{
                         video.play().catch(() => {{}});
-                    }});
-                }}
+                    }}
+                }});
             }}
 
             aspectSelect.addEventListener("change", () => {{
