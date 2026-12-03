@@ -6,11 +6,12 @@ import shutil
 import tempfile
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pyrogram import Client, filters
 
 from config import Config
@@ -31,16 +32,50 @@ bot = None
 # Pyrogram/Pyrofork streams Telegram files in chunks of up to 1 MiB.
 TELEGRAM_CHUNK_SIZE = 1024 * 1024
 
-# Cache & 4 GB safeguard settings
+# Cache & large-file safeguard settings
 CACHE_DIR = Path(tempfile.gettempdir()) / "mawaflix_stream_cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 MKV_CACHE_TTL = 6 * 60 * 60
-MAX_CACHE_BYTES = 512 * 1024 * 1024         # 512 MiB default cache budget
+MAX_CACHE_BYTES = 512 * 1024 * 1024         # 512 MiB disk budget for converted MP4s
 MAX_MKV_CONVERT_BYTES = 1024 * 1024 * 1024  # 1 GiB limit for live MKV->MP4 conversion
+MAX_CHUNK_CACHE_BYTES = 64 * 1024 * 1024    # 64 MiB in-memory LRU for Telegram chunks
 
 mkv_locks: dict[str, asyncio.Lock] = {}
 mkv_cache: dict[str, tuple[Path, float]] = {}  # unique_id -> (path, last_used_ts)
 mkv_jobs: dict[str, dict] = {}               # unique_id -> {"state": ..., "detail": ...}
+
+# Bounded LRU cache for 1 MiB Telegram chunks: (chat_id, message_id, chunk_idx) -> bytes
+chunk_cache: OrderedDict[tuple[int, int, int], bytes] = OrderedDict()
+chunk_cache_bytes = 0
+chunk_cache_lock = asyncio.Lock()
+
+
+# ==================== TELEGRAM CHUNK LRU CACHE ====================
+
+async def _get_cached_chunk(key: tuple[int, int, int]) -> bytes | None:
+    async with chunk_cache_lock:
+        data = chunk_cache.get(key)
+        if data is not None:
+            chunk_cache.move_to_end(key)
+        return data
+
+
+async def _put_cached_chunk(key: tuple[int, int, int], data: bytes):
+    global chunk_cache_bytes
+    if not data or len(data) > MAX_CHUNK_CACHE_BYTES:
+        return
+
+    async with chunk_cache_lock:
+        if key in chunk_cache:
+            old = chunk_cache.pop(key)
+            chunk_cache_bytes -= len(old)
+
+        chunk_cache[key] = data
+        chunk_cache_bytes += len(data)
+
+        while chunk_cache_bytes > MAX_CHUNK_CACHE_BYTES and chunk_cache:
+            _, evicted = chunk_cache.popitem(last=False)
+            chunk_cache_bytes -= len(evicted)
 
 
 # ==================== MIME HELPERS ====================
@@ -103,38 +138,83 @@ def range_headers(start: int, end: int, file_size: int, filename: str):
 
 
 async def telegram_range_chunks(message, start: int, end: int):
-    """Yield only the requested byte interval from Telegram."""
+    """Yield only the requested byte interval from Telegram, using LRU chunk cache."""
     first_chunk = start // TELEGRAM_CHUNK_SIZE
     last_chunk = end // TELEGRAM_CHUNK_SIZE
-    chunk_count = last_chunk - first_chunk + 1
 
-    current_chunk = first_chunk
+    chat_id = message.chat.id
+    message_id = message.id
+
     sent = 0
     expected = end - start + 1
+    missing_indices: list[int] = []
 
-    async for chunk in bot.stream_media(
-        message,
-        offset=first_chunk,
-        limit=chunk_count
-    ):
-        chunk_start = current_chunk * TELEGRAM_CHUNK_SIZE
-        chunk_end = chunk_start + len(chunk) - 1
-        current_chunk += 1
+    for idx in range(first_chunk, last_chunk + 1):
+        cached = await _get_cached_chunk((chat_id, message_id, idx))
+        if cached is not None:
+            chunk_start = idx * TELEGRAM_CHUNK_SIZE
+            chunk_end = chunk_start + len(cached) - 1
+            wanted_start = max(start, chunk_start)
+            wanted_end = min(end, chunk_end)
+            if wanted_start <= wanted_end:
+                piece = cached[
+                    wanted_start - chunk_start:
+                    wanted_end - chunk_start + 1
+                ]
+                if piece:
+                    sent += len(piece)
+                    yield piece
+            if sent >= expected:
+                return
+        else:
+            missing_indices.append(idx)
 
-        wanted_start = max(start, chunk_start)
-        wanted_end = min(end, chunk_end)
+    # Fetch missing chunks in contiguous runs from Telegram
+    if missing_indices:
+        run_start = missing_indices[0]
+        prev_idx = missing_indices[0]
+        runs: list[tuple[int, int]] = []
 
-        if wanted_start <= wanted_end:
-            piece = chunk[
-                wanted_start - chunk_start:
-                wanted_end - chunk_start + 1
-            ]
-            if piece:
-                sent += len(piece)
-                yield piece
+        for idx in missing_indices[1:]:
+            if idx == prev_idx + 1:
+                prev_idx = idx
+            else:
+                runs.append((run_start, prev_idx - run_start + 1))
+                run_start = idx
+                prev_idx = idx
+        runs.append((run_start, prev_idx - run_start + 1))
 
-        if sent >= expected:
-            break
+        for offset, limit in runs:
+            current_chunk = offset
+            async for chunk in bot.stream_media(
+                message,
+                offset=offset,
+                limit=limit
+            ):
+                if chunk:
+                    await _put_cached_chunk((chat_id, message_id, current_chunk), chunk)
+
+                chunk_start = current_chunk * TELEGRAM_CHUNK_SIZE
+                chunk_end = chunk_start + len(chunk) - 1
+                current_chunk += 1
+
+                wanted_start = max(start, chunk_start)
+                wanted_end = min(end, chunk_end)
+
+                if wanted_start <= wanted_end:
+                    piece = chunk[
+                        wanted_start - chunk_start:
+                        wanted_end - chunk_start + 1
+                    ]
+                    if piece:
+                        sent += len(piece)
+                        yield piece
+
+                if sent >= expected:
+                    break
+
+            if sent >= expected:
+                break
 
     if sent != expected:
         logger.warning(
@@ -234,7 +314,7 @@ async def _run_mkv_conversion(unique_id: str, message, original_name: str, file_
             msg = (
                 f"File is {file_size / (1024**3):.2f} GiB (exceeds "
                 f"{MAX_MKV_CONVERT_BYTES / (1024**3):.2f} GiB conversion limit); "
-                "streaming directly."
+                "streaming directly (browsers may stall on raw MKV)."
             )
             mkv_jobs[unique_id] = {"state": "too_large", "detail": msg}
             return None
@@ -265,7 +345,6 @@ async def _run_mkv_conversion(unique_id: str, message, original_name: str, file_
 
             downloaded_path = str(downloaded_path)
 
-            # Fast remux first (no re-encoding)
             mkv_jobs[unique_id] = {"state": "converting", "detail": "Remuxing MKV to MP4..."}
             remux_command = [
                 "ffmpeg", "-y",
@@ -357,8 +436,8 @@ def schedule_mkv_conversion(unique_id: str, message, original_name: str, file_si
         mkv_jobs[unique_id] = {
             "state": "too_large",
             "detail": (
-                f"Large file ({file_size / (1024**3):.2f} GiB) exceeds live conversion limit; "
-                "streaming directly."
+                f"Large MKV ({file_size / (1024**3):.2f} GiB) exceeds live conversion limit; "
+                "direct MKV streaming may buffer or fail in browser players."
             )
         }
         return
@@ -703,7 +782,6 @@ async def stream_response(unique_id: str, request: Request):
         source_kind = "local"
         force_mp4 = True
     elif is_mkv and file_size <= MAX_MKV_CONVERT_BYTES:
-        # Kick off background conversion if not started yet, then stream directly in the meantime
         schedule_mkv_conversion(unique_id, message, original_name, file_size)
         actual_size = file_size
         download_name = original_name
@@ -780,5 +858,7 @@ async def health():
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "max_mkv_convert_bytes": MAX_MKV_CONVERT_BYTES,
         "max_cache_bytes": MAX_CACHE_BYTES,
+        "chunk_cache_bytes": chunk_cache_bytes,
+        "max_chunk_cache_bytes": MAX_CHUNK_CACHE_BYTES,
         "streaming": "HTTP Range enabled"
     }
