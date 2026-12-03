@@ -2,6 +2,7 @@ import asyncio
 import logging
 import mimetypes
 import os
+import shutil
 import tempfile
 import uuid
 from collections import OrderedDict
@@ -28,6 +29,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 bot = None
+FFMPEG_BIN = shutil.which("ffmpeg")
 
 # Pyrogram/Pyrofork streams Telegram files in chunks of up to 1 MiB.
 TELEGRAM_CHUNK_SIZE = 1024 * 1024
@@ -41,6 +43,10 @@ MAX_CHUNK_CACHE_BYTES = 64 * 1024 * 1024  # 64 MiB default in-memory chunk cache
 chunk_cache: OrderedDict[tuple[int, int, int], bytes] = OrderedDict()
 chunk_cache_bytes = 0
 chunk_cache_lock = asyncio.Lock()
+
+# Single-worker protection: at most 1 live ffmpeg time-seek stream at a time
+SEEK_FFMPEG_SEMAPHORE = asyncio.Semaphore(1)
+MAX_SEEK_WINDOW_SECONDS = 1800  # 30-minute window per seek to keep memory & CPU bounded
 
 
 def _cleanup_session_dir(directory: Path):
@@ -232,6 +238,87 @@ async def telegram_range_chunks(message, start: int, end: int):
             sent,
             expected
         )
+
+
+# ==================== ZERO-DISK TIMESTAMP SEEK STREAM ====================
+
+async def timestamp_seek_stream(message, file_size: int, start_seconds: int):
+    """Stream a fragmented MP4 window starting near start_seconds with zero disk writes."""
+    if not FFMPEG_BIN:
+        raise HTTPException(
+            status_code=503,
+            detail="Timestamp seeking requires ffmpeg on the server"
+        )
+
+    if SEEK_FFMPEG_SEMAPHORE.locked():
+        raise HTTPException(
+            status_code=429,
+            detail="Server is busy processing another time-skip. Please retry or use Download."
+        )
+
+    async with SEEK_FFMPEG_SEMAPHORE:
+        cmd = [
+            FFMPEG_BIN,
+            "-loglevel", "error",
+            "-ss", str(start_seconds),
+            "-i", "pipe:0",
+            "-t", str(MAX_SEEK_WINDOW_SECONDS),
+            "-map", "0:v:0?",
+            "-map", "0:a:0?",
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-crf", "24",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+            "-f", "mp4",
+            "pipe:1",
+        ]
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        async def _feed_stdin():
+            try:
+                async for piece in telegram_range_chunks(message, 0, file_size - 1):
+                    if proc.stdin is None:
+                        break
+                    proc.stdin.write(piece)
+                    await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError, asyncio.CancelledError):
+                pass
+            except Exception:
+                logger.exception("Error feeding Telegram stream to ffmpeg")
+            finally:
+                if proc.stdin and not proc.stdin.is_closing():
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+
+        feeder_task = asyncio.create_task(_feed_stdin())
+
+        try:
+            assert proc.stdout is not None
+            while True:
+                out_chunk = await proc.stdout.read(65536)
+                if not out_chunk:
+                    break
+                yield out_chunk
+        finally:
+            feeder_task.cancel()
+            try:
+                await feeder_task
+            except asyncio.CancelledError:
+                pass
+
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
 
 
 # ==================== MEDIA RESOLUTION HELPER ====================
@@ -427,8 +514,8 @@ async def show_page(unique_id: str, request: Request):
     if is_mkv:
         mkv_banner = (
             '<p class="mkv-tip">⚠️ MKV or non-browser codecs (like HEVC/AC3/DTS) may not play '
-            "in all web browsers. If time-skipping in VLC freezes the picture while the timer moves, "
-            "use <strong>Download</strong> for smooth seeking.</p>"
+            "in all web browsers. Use <strong>Time Skip</strong> below for clean timestamp jumping "
+            "or <strong>Download</strong> for full local control.</p>"
         )
 
     html = f"""
@@ -471,6 +558,20 @@ async def show_page(unique_id: str, request: Request):
                 margin-top: 10px; padding: 10px 12px;
                 background: rgba(250, 204, 21, 0.08); border-radius: 8px;
             }}
+            .seek-bar {{
+                display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+                margin-top: 14px; padding-top: 14px; border-top: 1px solid #24202f;
+            }}
+            .seek-label {{ font-size: 13px; color: #d8b4fe; font-weight: bold; margin-right: 4px; }}
+            .seek-btn {{
+                padding: 7px 11px; border-radius: 7px; border: 1px solid #3a3154;
+                background: #1a1627; color: #fff; font-size: 12px; cursor: pointer;
+            }}
+            .seek-btn.active {{ background: #9333ea; border-color: #c084fc; }}
+            .seek-input {{
+                width: 90px; padding: 7px 9px; border-radius: 7px;
+                border: 1px solid #3a3154; background: #0b0912; color: #fff; font-size: 12px;
+            }}
             .actions {{
                 display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px;
             }}
@@ -496,7 +597,7 @@ async def show_page(unique_id: str, request: Request):
         <main>
             <div class="player">
                 <video id="video-player" controls playsinline preload="metadata">
-                    <source src="/stream/{quote(unique_id)}" type="{escape(source_mime)}">
+                    <source id="video-source" src="/stream/{quote(unique_id)}" type="{escape(source_mime)}">
                     Your browser does not support HTML5 video.
                 </video>
             </div>
@@ -504,6 +605,17 @@ async def show_page(unique_id: str, request: Request):
                 <h2>🎬 MAWAFLIX STREAM</h2>
                 <p class="description">File: {escape(original_name)} ({size_gb}) — streamed directly from Telegram without saving to disk.</p>
                 {mkv_banner}
+                <div class="seek-bar">
+                    <span class="seek-label">⏱ Time Skip:</span>
+                    <button type="button" class="seek-btn active" data-sec="0">Start (0s)</button>
+                    <button type="button" class="seek-btn" data-sec="300">5m</button>
+                    <button type="button" class="seek-btn" data-sec="900">15m</button>
+                    <button type="button" class="seek-btn" data-sec="1800">30m</button>
+                    <button type="button" class="seek-btn" data-sec="2700">45m</button>
+                    <button type="button" class="seek-btn" data-sec="3600">60m</button>
+                    <input type="number" id="custom-sec" class="seek-input" min="0" placeholder="Sec (e.g. 600)">
+                    <button type="button" class="seek-btn" id="custom-go">Jump</button>
+                </div>
                 <div class="actions">
                     <a class="btn primary" href="{escape(download_url)}">⬇ Download File</a>
                     <a class="btn" href="{escape(vlc_url)}">▶ Open in VLC</a>
@@ -514,8 +626,42 @@ async def show_page(unique_id: str, request: Request):
         </main>
         <footer>Powered by MAWAFLIX STREAM</footer>
         <script>
+            const uniqueId = "{quote(unique_id)}";
+            const baseSourceMime = "{escape(source_mime)}";
             const video = document.getElementById("video-player");
+            const source = document.getElementById("video-source");
             const status = document.getElementById("player-status");
+            const buttons = document.querySelectorAll(".seek-btn[data-sec]");
+            const customInput = document.getElementById("custom-sec");
+            const customGo = document.getElementById("custom-go");
+
+            function jumpToSeconds(sec) {{
+                const clamped = Math.max(0, Math.floor(Number(sec) || 0));
+                buttons.forEach(btn => {{
+                    btn.classList.toggle("active", Number(btn.dataset.sec) === clamped);
+                }});
+                if (clamped === 0) {{
+                    source.src = `/stream/${{uniqueId}}`;
+                    source.type = baseSourceMime;
+                    status.textContent = "✓ Switched to direct range stream (0s)";
+                }} else {{
+                    source.src = `/stream/${{uniqueId}}?t=${{clamped}}`;
+                    source.type = "video/mp4";
+                    status.textContent = `⏳ Seeking smoothly to ${{clamped}}s...`;
+                }}
+                video.load();
+                video.play().catch(() => {{}});
+            }}
+
+            buttons.forEach(btn => {{
+                btn.addEventListener("click", () => jumpToSeconds(btn.dataset.sec));
+            }});
+
+            customGo.addEventListener("click", () => jumpToSeconds(customInput.value));
+            customInput.addEventListener("keydown", (e) => {{
+                if (e.key === "Enter") jumpToSeconds(customInput.value);
+            }});
+
             video.addEventListener("waiting", () => {{
                 status.textContent = "⏳ Buffering video...";
             }});
@@ -523,7 +669,7 @@ async def show_page(unique_id: str, request: Request):
                 status.textContent = "▶️ Playing video";
             }});
             video.addEventListener("error", () => {{
-                status.textContent = "❌ Browser playback failed. Try Open in VLC, Open in MX Player, or Download.";
+                status.textContent = "❌ Playback failed or server seek slot busy. Try Download or VLC.";
             }});
         </script>
     </body>
@@ -533,10 +679,31 @@ async def show_page(unique_id: str, request: Request):
     return HTMLResponse(content=html)
 
 
-# ==================== ZERO-DISK DIRECT RANGE STREAM ====================
+# ==================== ZERO-DISK DIRECT RANGE & TIMESTAMP STREAM ====================
 
 async def stream_response(unique_id: str, request: Request):
     message, _, file_size, original_name, raw_mime, _ = await resolve_media_context(unique_id)
+
+    t_param = request.query_params.get("t")
+    if t_param is not None and t_param != "":
+        try:
+            start_seconds = int(t_param)
+            if start_seconds < 0:
+                raise ValueError("Negative timestamp")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid timestamp parameter 't'")
+
+        if start_seconds > 0:
+            safe_name = os.path.basename(original_name).replace('"', "")
+            return StreamingResponse(
+                timestamp_seek_stream(message, file_size, start_seconds),
+                status_code=200,
+                media_type="video/mp4",
+                headers={
+                    "Content-Disposition": f'inline; filename="{safe_name}.mp4"',
+                    "Cache-Control": "no-store",
+                },
+            )
 
     stream_mime = resolve_mime_type(original_name, raw_mime)
     force_download = request.query_params.get("download") in {"1", "true", "yes"}
@@ -599,7 +766,8 @@ async def health():
         "database": "connected" if db.client else "disconnected",
         "bot": "connected" if bot and bot.is_connected else "disconnected",
         "disk_download": "disabled",
+        "ffmpeg_available": bool(FFMPEG_BIN),
         "chunk_cache_bytes": chunk_cache_bytes,
         "max_chunk_cache_bytes": MAX_CHUNK_CACHE_BYTES,
-        "streaming": "HTTP Range enabled"
+        "streaming": "HTTP Range + Timestamp Seek enabled"
     }
