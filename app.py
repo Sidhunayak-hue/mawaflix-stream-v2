@@ -2,12 +2,13 @@ import asyncio
 import logging
 import mimetypes
 import os
-import shutil
 import tempfile
 import uuid
 from collections import OrderedDict
 from contextlib import asynccontextmanager
+from html import escape
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
@@ -35,11 +36,8 @@ TELEGRAM_CHUNK_SIZE = 1024 * 1024
 SESSION_DIR = Path(tempfile.gettempdir()) / "mawaflix_stream_session"
 SESSION_DIR.mkdir(parents=True, exist_ok=True)
 
-# Safeguards for large files (such as 4 GB videos) on constrained instances
-MAX_MKV_PIPE_BYTES = int(1.5 * 1024 * 1024 * 1024)  # 1.5 GiB cap for live FFmpeg piping
-MAX_CHUNK_CACHE_BYTES = 64 * 1024 * 1024            # 64 MiB bounded LRU cache for Telegram chunks
-
 # Bounded LRU cache for 1 MiB Telegram chunks: (chat_id, message_id, chunk_idx) -> bytes
+MAX_CHUNK_CACHE_BYTES = 64 * 1024 * 1024  # 64 MiB default in-memory chunk cache
 chunk_cache: OrderedDict[tuple[int, int, int], bytes] = OrderedDict()
 chunk_cache_bytes = 0
 chunk_cache_lock = asyncio.Lock()
@@ -75,9 +73,7 @@ async def _put_cached_chunk(key: tuple[int, int, int], data: bytes):
 
 # ==================== MIME HELPERS ====================
 
-def resolve_mime_type(filename: str, telegram_mime: str | None = None, force_mp4: bool = False) -> str:
-    if force_mp4:
-        return "video/mp4"
+def resolve_mime_type(filename: str, telegram_mime: str | None = None) -> str:
     cleaned_mime = (telegram_mime or "").split(";")[0].strip().lower()
     if cleaned_mime and cleaned_mime != "application/octet-stream":
         return cleaned_mime
@@ -121,22 +117,14 @@ def parse_range_header(range_header: str, file_size: int):
     return start, end
 
 
-def range_headers(start: int, end: int, file_size: int, filename: str):
+def range_headers(start: int, end: int, file_size: int, filename: str, force_download: bool = False):
     safe_name = os.path.basename(filename).replace('"', "")
+    disposition = "attachment" if force_download else "inline"
     return {
         "Accept-Ranges": "bytes",
         "Content-Length": str(end - start + 1),
         "Content-Range": f"bytes {start}-{end}/{file_size}",
-        "Content-Disposition": f'inline; filename="{safe_name}"',
-        "Cache-Control": "no-store",
-    }
-
-
-def pipe_headers(filename: str):
-    safe_name = os.path.basename(filename).replace('"', "")
-    return {
-        "Accept-Ranges": "none",
-        "Content-Disposition": f'inline; filename="{safe_name}"',
+        "Content-Disposition": f'{disposition}; filename="{safe_name}"',
         "Cache-Control": "no-store",
     }
 
@@ -227,77 +215,6 @@ async def telegram_range_chunks(message, start: int, end: int):
         )
 
 
-async def ffmpeg_pipe_mkv_stream(message):
-    """Stream Telegram MKV chunks through FFmpeg stdin->stdout as fragmented MP4 without saving to disk."""
-    if not shutil.which("ffmpeg"):
-        raise HTTPException(status_code=503, detail="FFmpeg is not installed on the server")
-
-    # Fast remux pipe first (no video/audio re-encoding when already browser-compatible)
-    command = [
-        "ffmpeg",
-        "-hide_banner",
-        "-loglevel", "error",
-        "-i", "pipe:0",
-        "-map", "0:v:0?",
-        "-map", "0:a:0?",
-        "-c", "copy",
-        "-movflags", "frag_keyframe+empty_moov+faststart",
-        "-f", "mp4",
-        "pipe:1",
-    ]
-
-    process = await asyncio.create_subprocess_exec(
-        *command,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-
-    async def feed_telegram_chunks():
-        try:
-            async for chunk in bot.stream_media(message, offset=0):
-                if not chunk or process.stdin is None:
-                    continue
-                if process.stdin.is_closing():
-                    break
-                process.stdin.write(chunk)
-                await process.stdin.drain()
-        except (BrokenPipeError, ConnectionResetError, asyncio.CancelledError):
-            pass
-        except Exception:
-            logger.exception("Error feeding Telegram stream into FFmpeg pipe")
-        finally:
-            if process.stdin and not process.stdin.is_closing():
-                try:
-                    process.stdin.close()
-                except Exception:
-                    pass
-
-    feeder_task = asyncio.create_task(feed_telegram_chunks())
-
-    try:
-        assert process.stdout is not None
-        while True:
-            data = await process.stdout.read(256 * 1024)
-            if not data:
-                break
-            yield data
-    finally:
-        if not feeder_task.done():
-            feeder_task.cancel()
-            try:
-                await feeder_task
-            except asyncio.CancelledError:
-                pass
-
-        if process.returncode is None:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-        await process.wait()
-
-
 # ==================== MEDIA RESOLUTION HELPER ====================
 
 async def resolve_media_context(unique_id: str):
@@ -333,12 +250,10 @@ async def resolve_media_context(unique_id: str):
     original_name = os.path.basename(
         getattr(media, "file_name", None) or f"mawaflix_{unique_id}"
     )
-    extension = Path(original_name).suffix.lower()
     raw_mime = getattr(media, "mime_type", None)
-    is_mkv = extension == ".mkv" or "matroska" in (raw_mime or "").lower()
-    can_pipe_mkv = bool(is_mkv and file_size <= MAX_MKV_PIPE_BYTES and shutil.which("ffmpeg"))
+    is_mkv = Path(original_name).suffix.lower() == ".mkv" or "matroska" in (raw_mime or "").lower()
 
-    return message, media, file_size, original_name, raw_mime, is_mkv, can_pipe_mkv
+    return message, media, file_size, original_name, raw_mime, is_mkv
 
 
 # ==================== FASTAPI LIFESPAN ====================
@@ -472,21 +387,31 @@ async def home():
 # ==================== SHOW PAGE ====================
 
 @app.get("/show/{unique_id}", response_class=HTMLResponse)
-async def show_page(unique_id: str):
-    _, _, file_size, original_name, raw_mime, is_mkv, can_pipe_mkv = await resolve_media_context(unique_id)
+async def show_page(unique_id: str, request: Request):
+    _, _, file_size, original_name, raw_mime, is_mkv = await resolve_media_context(unique_id)
 
-    effective_name = f"{Path(original_name).stem}.mp4" if can_pipe_mkv else original_name
-    source_mime = resolve_mime_type(effective_name, raw_mime, force_mp4=can_pipe_mkv)
+    source_mime = resolve_mime_type(original_name, raw_mime)
     size_gb = f"{file_size / (1024**3):.2f} GiB"
 
-    note_text = "✓ Zero-disk direct range streaming enabled"
-    if is_mkv and not can_pipe_mkv:
-        note_text = (
-            f"ℹ️ Large MKV ({size_gb}) streams directly without disk download; "
-            "browsers may stall on raw MKV or non-browser audio/video codecs."
+    base = (Config.BASE_URL or str(request.base_url)).rstrip("/")
+    stream_url = f"{base}/stream/{unique_id}"
+    download_url = f"{base}/stream/{unique_id}?download=1"
+
+    # Strip scheme for external player deep links
+    host_and_path = stream_url.split("://", 1)[-1]
+    vlc_url = f"vlc://{stream_url}"
+    mx_intent_url = (
+        f"intent://{host_and_path}#Intent;scheme=https;"
+        "package=com.mxtech.videoplayer.ad;end"
+    )
+
+    mkv_banner = ""
+    if is_mkv:
+        mkv_banner = (
+            '<p class="mkv-tip">⚠️ MKV or non-browser codecs (like HEVC/AC3/DTS) may not play '
+            "in all web browsers. Use <strong>Open in VLC</strong>, <strong>Open in MX Player</strong>, "
+            "or <strong>Download</strong> for best playback.</p>"
         )
-    elif can_pipe_mkv:
-        note_text = "✓ Zero-disk MKV pipe streaming enabled"
 
     html = f"""
     <!DOCTYPE html>
@@ -494,7 +419,7 @@ async def show_page(unique_id: str):
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>MAWAFLIX STREAM</title>
+        <title>MAWAFLIX STREAM - {escape(original_name)}</title>
         <style>
             * {{ margin: 0; padding: 0; box-sizing: border-box; }}
             body {{
@@ -523,7 +448,22 @@ async def show_page(unique_id: str):
             }}
             .details h2 {{ font-size: 18px; margin-bottom: 10px; }}
             .description {{ color: #aaa5b5; font-size: 14px; line-height: 1.6; }}
-            .status {{ color: #b77aff; font-size: 14px; margin-top: 10px; }}
+            .mkv-tip {{
+                color: #facc15; font-size: 13px; line-height: 1.5;
+                margin-top: 10px; padding: 10px 12px;
+                background: rgba(250, 204, 21, 0.08); border-radius: 8px;
+            }}
+            .actions {{
+                display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px;
+            }}
+            .btn {{
+                display: inline-block; padding: 10px 16px; border-radius: 8px;
+                text-decoration: none; font-size: 13px; font-weight: bold;
+                background: #1d192b; color: #fff; border: 1px solid #3a3154;
+            }}
+            .btn.primary {{ background: #9333ea; border-color: #a855f7; }}
+            .btn:hover {{ opacity: 0.9; }}
+            .status {{ color: #b77aff; font-size: 14px; margin-top: 14px; }}
             footer {{ text-align: center; color: #777180; font-size: 13px; padding: 35px 10px; }}
             @media(max-width: 600px) {{
                 main {{ width: 96%; margin-top: 25px; }}
@@ -537,15 +477,21 @@ async def show_page(unique_id: str):
         </header>
         <main>
             <div class="player">
-                <video id="video-player" controls playsinline preload="metadata" controlsList="nodownload">
-                    <source src="/stream/{unique_id}" type="{source_mime}">
+                <video id="video-player" controls playsinline preload="metadata">
+                    <source src="/stream/{quote(unique_id)}" type="{escape(source_mime)}">
                     Your browser does not support HTML5 video.
                 </video>
             </div>
             <div class="details">
                 <h2>🎬 MAWAFLIX STREAM</h2>
-                <p class="description">File: {original_name} ({size_gb}) — streamed directly from Telegram without saving to disk.</p>
-                <p class="status" id="player-status">{note_text}</p>
+                <p class="description">File: {escape(original_name)} ({size_gb}) — streamed directly from Telegram without saving to disk.</p>
+                {mkv_banner}
+                <div class="actions">
+                    <a class="btn primary" href="{escape(download_url)}">⬇ Download File</a>
+                    <a class="btn" href="{escape(vlc_url)}">▶ Open in VLC</a>
+                    <a class="btn" href="{escape(mx_intent_url)}">▶ Open in MX Player</a>
+                </div>
+                <p class="status" id="player-status">✓ Direct range streaming ready</p>
             </div>
         </main>
         <footer>Powered by MAWAFLIX STREAM</footer>
@@ -559,7 +505,7 @@ async def show_page(unique_id: str):
                 status.textContent = "▶️ Playing video";
             }});
             video.addEventListener("error", () => {{
-                status.textContent = "❌ Playback failed. Check file codecs or open in a compatible media player.";
+                status.textContent = "❌ Browser playback failed. Try Open in VLC, Open in MX Player, or Download.";
             }});
         </script>
     </body>
@@ -569,26 +515,16 @@ async def show_page(unique_id: str):
     return HTMLResponse(content=html)
 
 
-# ==================== VIDEO STREAM WITHOUT DISK DOWNLOAD ====================
+# ==================== ZERO-DISK DIRECT RANGE STREAM ====================
 
 async def stream_response(unique_id: str, request: Request):
-    message, _, file_size, original_name, raw_mime, _, can_pipe_mkv = await resolve_media_context(unique_id)
+    message, _, file_size, original_name, raw_mime, _ = await resolve_media_context(unique_id)
 
-    # Zero-disk pipe mode for moderate MKV files (no file_size range header)
-    if can_pipe_mkv:
-        out_name = f"{Path(original_name).stem}.mp4"
-        headers = pipe_headers(out_name)
-        if request.method == "HEAD":
-            return Response(status_code=200, media_type="video/mp4", headers=headers)
-        logger.info("Piping MKV without disk download: %s (%s)", unique_id, original_name)
-        return StreamingResponse(
-            ffmpeg_pipe_mkv_stream(message),
-            status_code=200,
-            media_type="video/mp4",
-            headers=headers,
-        )
+    stream_mime = resolve_mime_type(original_name, raw_mime)
+    force_download = request.query_params.get("download") in {"1", "true", "yes"}
+    if force_download:
+        stream_mime = "application/octet-stream"
 
-    stream_mime = resolve_mime_type(original_name, raw_mime, force_mp4=False)
     range_header = request.headers.get("range")
 
     try:
@@ -609,7 +545,7 @@ async def stream_response(unique_id: str, request: Request):
         start, end = selected_range
         status_code = 206
 
-    headers = range_headers(start, end, file_size, original_name)
+    headers = range_headers(start, end, file_size, original_name, force_download=force_download)
 
     if request.method == "HEAD":
         return Response(
@@ -644,9 +580,7 @@ async def health():
         "status": "healthy",
         "database": "connected" if db.client else "disconnected",
         "bot": "connected" if bot and bot.is_connected else "disconnected",
-        "ffmpeg": bool(shutil.which("ffmpeg")),
         "disk_download": "disabled",
-        "max_mkv_pipe_bytes": MAX_MKV_PIPE_BYTES,
         "chunk_cache_bytes": chunk_cache_bytes,
         "max_chunk_cache_bytes": MAX_CHUNK_CACHE_BYTES,
         "streaming": "HTTP Range enabled"
