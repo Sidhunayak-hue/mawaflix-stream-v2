@@ -2,9 +2,9 @@ import asyncio
 import logging
 import os
 import shutil
-import tempfile
 import time
 import uuid
+import tempfile
 
 from pathlib import Path
 from contextlib import asynccontextmanager
@@ -31,14 +31,7 @@ bot = None
 # Pyrogram/Pyrofork streams Telegram files in chunks of up to 1 MiB.
 TELEGRAM_CHUNK_SIZE = 1024 * 1024
 
-# MKV files need a browser-compatible MP4 container. Converted files are
-# cached on Render's temporary disk so subsequent Range requests do not
-# download and convert the same MKV again.
-CACHE_DIR = Path(tempfile.gettempdir()) / "mawaflix_stream_cache"
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
-MKV_CACHE_TTL = 6 * 60 * 60
-mkv_locks = {}
-mkv_cache = {}
+# MKV files are converted progressively through FFmpeg without full-file disk caching.
 
 
 # ==================== HTTP RANGE HELPERS ====================
@@ -144,131 +137,174 @@ async def local_file_range_chunks(path: Path, start: int, end: int):
             yield data
 
 
-# ==================== MKV PREPARATION ====================
+# ==================== PROGRESSIVE MKV STREAMING ====================
 
-async def cleanup_old_mkv_cache():
-    now = time.time()
+async def read_ffmpeg_stderr(stream, unique_id: str):
+    """Drain FFmpeg stderr continuously so its pipe cannot block."""
+    recent_lines = []
 
-    for unique_id, (cached_path, created_at) in list(mkv_cache.items()):
-        if now - created_at > MKV_CACHE_TTL:
-            try:
-                cached_path.unlink(missing_ok=True)
-            except Exception:
-                logger.exception("Unable to remove old cache file: %s", cached_path)
-            mkv_cache.pop(unique_id, None)
+    while True:
+        line = await stream.readline()
+        if not line:
+            break
+
+        decoded = line.decode("utf-8", errors="replace").strip()
+        if decoded:
+            recent_lines.append(decoded)
+            if len(recent_lines) > 60:
+                recent_lines.pop(0)
+
+            if "error" in decoded.lower() or "failed" in decoded.lower():
+                logger.warning("FFmpeg [%s]: %s", unique_id, decoded)
+
+    return "\n".join(recent_lines)
 
 
-async def prepare_mkv_mp4(unique_id: str, message, original_name: str):
-    """Download and remux an MKV once, then reuse the cached MP4."""
-    await cleanup_old_mkv_cache()
+async def progressive_mkv_chunks(message, unique_id: str, original_name: str):
+    """
+    Stream Telegram MKV chunks into FFmpeg and yield fragmented MP4 output.
+    The full source file is never saved to disk.
+    """
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("FFmpeg is not installed on the server")
 
-    cached = mkv_cache.get(unique_id)
-    if cached and cached[0].is_file():
-        return cached[0]
+    command = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel", "warning",
+        "-fflags", "+genpts",
+        "-f", "matroska",
+        "-i", "pipe:0",
+        "-map", "0:v:0",
+        "-map", "0:a:0?",
+        # The supplied file is named x264, so copy its H.264 video to avoid
+        # a slow full video re-encode. Convert audio to broadly supported AAC.
+        "-c:v", "copy",
+        "-tag:v", "avc1",
+        "-c:a", "aac",
+        "-b:a", "128k",
+        "-ac", "2",
+        "-aac_coder", "fast",
+        "-threads", "1",
+        # Fragmented MP4 can be consumed before the complete file is known.
+        "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+        "-frag_duration", "2000000",
+        "-flush_packets", "1",
+        "-max_muxing_queue_size", "1024",
+        "-f", "mp4",
+        "pipe:1",
+    ]
 
-    lock = mkv_locks.setdefault(unique_id, asyncio.Lock())
+    logger.info(
+        "Starting progressive MKV stream: id=%s name=%s",
+        unique_id,
+        original_name,
+    )
 
-    async with lock:
-        cached = mkv_cache.get(unique_id)
-        if cached and cached[0].is_file():
-            return cached[0]
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
 
-        if not shutil.which("ffmpeg"):
-            raise HTTPException(
-                status_code=503,
-                detail="FFmpeg is not installed on the server"
-            )
+    stderr_task = asyncio.create_task(
+        read_ffmpeg_stderr(process.stderr, unique_id)
+    )
 
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-        work_dir = Path(tempfile.mkdtemp(prefix=f"mawaflix_{unique_id}_"))
-        source_path = work_dir / Path(original_name).name
-        output_path = CACHE_DIR / f"{unique_id}.mp4"
+    async def feed_telegram():
+        total_received = 0
+        last_log_at = time.monotonic()
 
         try:
-            logger.info("Downloading MKV for conversion: %s", original_name)
+            async for chunk in bot.stream_media(message):
+                if not chunk:
+                    continue
 
-            downloaded_path = await bot.download_media(
-                message,
-                file_name=str(source_path)
-            )
+                process.stdin.write(chunk)
+                await process.stdin.drain()
+                total_received += len(chunk)
 
-            if not downloaded_path or not Path(downloaded_path).is_file():
-                raise HTTPException(
-                    status_code=502,
-                    detail="Telegram could not download this MKV file"
-                )
-
-            downloaded_path = str(downloaded_path)
-
-            # First try a fast remux (no video re-encoding).
-            remux_command = [
-                "ffmpeg", "-y",
-                "-i", downloaded_path,
-                "-map", "0:v:0?",
-                "-map", "0:a:0?",
-                "-c", "copy",
-                "-movflags", "+faststart",
-                "-f", "mp4",
-                str(output_path)
-            ]
-
-            logger.info("Remuxing MKV to browser-compatible MP4")
-            process = await asyncio.create_subprocess_exec(
-                *remux_command,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE
-            )
-            _, stderr = await process.communicate()
-
-            if process.returncode != 0 or not output_path.is_file():
-                logger.warning(
-                    "Fast MKV remux failed; trying H.264/AAC conversion: %s",
-                    stderr.decode(errors="replace")[-1500:]
-                )
-                output_path.unlink(missing_ok=True)
-
-                transcode_command = [
-                    "ffmpeg", "-y",
-                    "-i", downloaded_path,
-                    "-map", "0:v:0?",
-                    "-map", "0:a:0?",
-                    "-c:v", "libx264",
-                    "-preset", "veryfast",
-                    "-crf", "23",
-                    "-c:a", "aac",
-                    "-b:a", "128k",
-                    "-movflags", "+faststart",
-                    "-f", "mp4",
-                    str(output_path)
-                ]
-
-                process = await asyncio.create_subprocess_exec(
-                    *transcode_command,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.PIPE
-                )
-                _, stderr = await process.communicate()
-
-                if process.returncode != 0 or not output_path.is_file():
-                    logger.error(
-                        "MKV conversion failed: %s",
-                        stderr.decode(errors="replace")[-3000:]
+                now = time.monotonic()
+                if now - last_log_at >= 15:
+                    logger.info(
+                        "MKV input received: id=%s downloaded=%.1f MB",
+                        unique_id,
+                        total_received / (1024 * 1024),
                     )
-                    raise HTTPException(
-                        status_code=415,
-                        detail=(
-                            "This MKV could not be converted for browser playback. "
-                            "Its video/audio codecs may not be supported."
-                        )
-                    )
+                    last_log_at = now
 
-            mkv_cache[unique_id] = (output_path, time.time())
-            logger.info("MKV conversion ready: %s", output_path)
-            return output_path
-
+            logger.info(
+                "Telegram MKV input finished: id=%s total=%.1f MB",
+                unique_id,
+                total_received / (1024 * 1024),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Telegram MKV input failed: id=%s", unique_id)
+            raise
         finally:
-            shutil.rmtree(work_dir, ignore_errors=True)
+            if process.stdin and not process.stdin.is_closing():
+                process.stdin.close()
+                try:
+                    await process.stdin.wait_closed()
+                except Exception:
+                    pass
+
+    feeder_task = asyncio.create_task(feed_telegram())
+    first_output_logged = False
+
+    try:
+        while True:
+            output_chunk = await process.stdout.read(256 * 1024)
+            if not output_chunk:
+                break
+
+            if not first_output_logged:
+                logger.info(
+                    "First progressive MP4 bytes ready: id=%s",
+                    unique_id,
+                )
+                first_output_logged = True
+
+            yield output_chunk
+
+        feeder_error = None
+        try:
+            await feeder_task
+        except Exception as exc:
+            feeder_error = exc
+
+        return_code = await process.wait()
+        stderr_text = await stderr_task
+
+        if return_code != 0:
+            logger.error(
+                "Progressive MKV FFmpeg failed: id=%s returncode=%s details=%s",
+                unique_id,
+                return_code,
+                stderr_text[-3000:],
+            )
+            raise RuntimeError("FFmpeg could not produce a playable MP4 stream")
+
+        if feeder_error:
+            raise RuntimeError("Telegram stopped delivering the MKV file") from feeder_error
+
+        logger.info("Progressive MKV stream completed: id=%s", unique_id)
+
+    finally:
+        if not feeder_task.done():
+            feeder_task.cancel()
+        await asyncio.gather(feeder_task, return_exceptions=True)
+
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+        if not stderr_task.done():
+            stderr_task.cancel()
+        await asyncio.gather(stderr_task, return_exceptions=True)
 
 
 # ==================== FASTAPI LIFESPAN ====================
@@ -403,88 +439,176 @@ async def home():
 @app.get("/show/{unique_id}", response_class=HTMLResponse)
 async def show_page(unique_id: str):
     message_id = await db.get_link(unique_id)
-
     if not message_id:
         raise HTTPException(status_code=404, detail="Video not found")
 
+    duration_seconds = None
+    if bot and bot.is_connected:
+        try:
+            stored_message = await bot.get_messages(
+                chat_id=Config.STORAGE_CHANNEL, message_ids=message_id
+            )
+            stored_media = (
+                stored_message.video or stored_message.document or stored_message.audio
+            ) if stored_message and not stored_message.empty else None
+            if stored_media:
+                candidate = getattr(stored_media, "duration", None)
+                if not candidate:
+                    for attribute in (getattr(stored_media, "attributes", None) or []):
+                        candidate = getattr(attribute, "duration", None)
+                        if candidate:
+                            break
+                if candidate and float(candidate) > 0:
+                    duration_seconds = float(candidate)
+        except Exception:
+            logger.exception("Could not read media duration: id=%s", unique_id)
+
+    duration_js = str(duration_seconds) if duration_seconds else "null"
     html = f"""
     <!DOCTYPE html>
     <html lang="en">
     <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>MAWAFLIX STREAM</title>
-        <style>
-            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
-            body {{
-                background: #08080d; color: white; font-family: Arial, sans-serif;
-                min-height: 100vh;
-            }}
-            header {{
-                height: 70px; padding: 0 6%; display: flex; align-items: center;
-                border-bottom: 1px solid #24202f; background: #0d0b13;
-            }}
-            .logo {{ font-size: 25px; font-weight: 900; letter-spacing: 1px; }}
-            .logo span {{ color: #a855f7; }}
-            main {{ width: 90%; max-width: 1050px; margin: 40px auto; }}
-            .player {{
-                width: 100%; background: #000; border: 1px solid #292238;
-                border-radius: 14px; overflow: hidden;
-                box-shadow: 0 15px 60px rgba(0,0,0,.4);
-            }}
-            video {{
-                display: block; width: 100%; max-height: 75vh;
-                aspect-ratio: 16 / 9; background: black;
-            }}
-            .details {{
-                margin-top: 25px; padding: 22px; background: #111019;
-                border: 1px solid #292238; border-radius: 12px;
-            }}
-            .details h2 {{ font-size: 18px; margin-bottom: 10px; }}
-            .description {{ color: #aaa5b5; font-size: 14px; line-height: 1.6; }}
-            .status {{ color: #b77aff; font-size: 14px; margin-top: 10px; }}
-            footer {{ text-align: center; color: #777180; font-size: 13px; padding: 35px 10px; }}
-            @media(max-width: 600px) {{
-                main {{ width: 96%; margin-top: 25px; }}
-                .logo {{ font-size: 21px; }}
-            }}
-        </style>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0">
+      <title>MAWAFLIX STREAM</title>
+      <style>
+        * {{ margin:0; padding:0; box-sizing:border-box; }}
+        body {{ background:#08080d; color:white; font-family:Arial,sans-serif; min-height:100vh; }}
+        header {{ height:70px; padding:0 6%; display:flex; align-items:center; border-bottom:1px solid #24202f; background:#0d0b13; }}
+        .logo {{ font-size:25px; font-weight:900; letter-spacing:1px; }}
+        .logo span {{ color:#a855f7; }}
+        main {{ width:90%; max-width:1050px; margin:40px auto; }}
+        .player {{ width:100%; background:#000; border:1px solid #292238; border-radius:14px; overflow:hidden; box-shadow:0 15px 60px rgba(0,0,0,.4); }}
+        video {{ display:block; width:100%; max-height:75vh; aspect-ratio:16/9; background:black; }}
+        .details {{ margin-top:25px; padding:22px; background:#111019; border:1px solid #292238; border-radius:12px; }}
+        .details h2 {{ font-size:18px; margin-bottom:10px; }}
+        .description {{ color:#aaa5b5; font-size:14px; line-height:1.6; }}
+        .status {{ color:#b77aff; font-size:14px; margin-top:10px; }}
+        footer {{ text-align:center; color:#777180; font-size:13px; padding:35px 10px; }}
+        @media(max-width:600px) {{ main {{ width:96%; margin-top:25px; }} .logo {{ font-size:21px; }} }}
+      </style>
     </head>
     <body>
-        <header>
-            <div class="logo">MAWA<span>FLIX</span></div>
-        </header>
-        <main>
-            <div class="player">
-                <video controls playsinline preload="metadata" controlsList="nodownload">
-                    <source src="/stream/{unique_id}" type="video/mp4">
-                    Your browser does not support HTML5 video.
-                </video>
-            </div>
-            <div class="details">
-                <h2>🎬 MAWAFLIX STREAM</h2>
-                <p class="description">Your video is stored securely in Telegram.</p>
-                <p class="status" id="player-status">✓ Video link verified</p>
-            </div>
-        </main>
-        <footer>Powered by MAWAFLIX STREAM</footer>
-        <script>
-            const video = document.querySelector("video");
-            const status = document.getElementById("player-status");
-            video.addEventListener("waiting", () => {{
-                status.textContent = "⏳ Buffering video...";
+      <header><div class="logo">MAWA<span>FLIX</span></div></header>
+      <main>
+        <div class="player"><video controls playsinline preload="metadata" controlsList="nodownload"></video></div>
+        <div class="details">
+          <h2>🎬 MAWAFLIX STREAM</h2>
+          <p class="description">Your video is stored securely in Telegram.</p>
+          <p class="status" id="player-status">Preparing video stream...</p>
+        </div>
+      </main>
+      <footer>Powered by MAWAFLIX STREAM</footer>
+      <script>
+        const video = document.querySelector("video");
+        const status = document.getElementById("player-status");
+        const streamUrl = "/stream/{unique_id}";
+        const knownDuration = {duration_js};
+        let lastSafeTime = 0;
+        const setStatus = message => status.textContent = message;
+
+        video.addEventListener("waiting", () => setStatus("⏳ Buffering video..."));
+        video.addEventListener("playing", () => setStatus("▶ Playing video"));
+        video.addEventListener("error", () => setStatus("❌ Playback failed. Check the file format or server logs."));
+        video.addEventListener("timeupdate", () => {{
+          for (let i=0; i<video.buffered.length; i++) {{
+            if (video.currentTime >= video.buffered.start(i)-0.25 &&
+                video.currentTime <= video.buffered.end(i)+0.25) {{
+              lastSafeTime = video.currentTime; break;
+            }}
+          }}
+        }});
+        video.addEventListener("seeking", () => {{
+          let available = false;
+          for (let i=0; i<video.buffered.length; i++) {{
+            if (video.currentTime >= video.buffered.start(i) &&
+                video.currentTime <= video.buffered.end(i)) available = true;
+          }}
+          if (!available && video.currentTime > lastSafeTime+1) {{
+            video.currentTime = lastSafeTime;
+            setStatus("ℹ️ You can seek within the part that has already buffered.");
+          }}
+        }});
+
+        async function playWithMSE() {{
+          if (!window.MediaSource || !MediaSource.isTypeSupported("video/mp4"))
+            throw new Error("MSE MP4 unsupported");
+
+          const ms = new MediaSource();
+          video.src = URL.createObjectURL(ms);
+          await new Promise((resolve,reject) => {{
+            ms.addEventListener("sourceopen",resolve,{{once:true}});
+            ms.addEventListener("error",reject,{{once:true}});
+          }});
+          if (knownDuration) ms.duration = knownDuration;
+
+          const response = await fetch(streamUrl);
+          if (!response.ok || !response.body) throw new Error("Stream HTTP "+response.status);
+          const reader = response.body.getReader();
+          let sb = null, pending = new Uint8Array(0);
+
+          function codecFromInit(data) {{
+            const marker = [0x61,0x76,0x63,0x43]; // avcC
+            for (let i=0; i<=data.length-8; i++) {{
+              if (data[i]===marker[0] && data[i+1]===marker[1] &&
+                  data[i+2]===marker[2] && data[i+3]===marker[3]) {{
+                const h = n => n.toString(16).padStart(2,"0");
+                return "avc1."+h(data[i+5])+h(data[i+6])+h(data[i+7]);
+              }}
+            }}
+            return null;
+          }}
+          async function append(data) {{
+            if (!data.length) return;
+            if (sb.updating) await new Promise(r=>sb.addEventListener("updateend",r,{{once:true}}));
+            const done = new Promise((resolve,reject) => {{
+              sb.addEventListener("updateend",resolve,{{once:true}});
+              sb.addEventListener("error",reject,{{once:true}});
             }});
-            video.addEventListener("playing", () => {{
-                status.textContent = "▶ Playing video";
-            }});
-            video.addEventListener("error", () => {{
-                status.textContent = "❌ Playback failed. Check the file format or server logs.";
-            }});
-        </script>
+            sb.appendBuffer(data); await done;
+          }}
+
+          while (true) {{
+            const part = await reader.read();
+            if (part.done) break;
+            if (!sb) {{
+              const joined = new Uint8Array(pending.length+part.value.length);
+              joined.set(pending); joined.set(part.value,pending.length); pending=joined;
+              const avc = codecFromInit(pending);
+              if (!avc) {{
+                if (pending.length > 2*1024*1024) throw new Error("MP4 codec header not found");
+                continue;
+              }}
+              const hasAac = pending.some((value, index) =>
+                value===0x6d && pending[index+1]===0x70 &&
+                pending[index+2]===0x34 && pending[index+3]===0x61
+              );
+              const codecs = avc + (hasAac ? ", mp4a.40.2" : "");
+              const mime = 'video/mp4; codecs="'+codecs+'"';
+              if (!MediaSource.isTypeSupported(mime)) throw new Error("Unsupported codec: "+mime);
+              sb = ms.addSourceBuffer(mime);
+              sb.mode = "segments";
+              await append(pending);
+              pending = new Uint8Array(0);
+            }} else {{
+              await append(part.value);
+            }}
+          }}
+          if (!sb) throw new Error("No MP4 initialization segment");
+          if (sb.updating) await new Promise(r=>sb.addEventListener("updateend",r,{{once:true}}));
+          if (ms.readyState==="open") ms.endOfStream();
+          setStatus("✓ Stream complete");
+        }}
+
+        playWithMSE().catch(error => {{
+          console.warn("MSE playback fallback:",error);
+          setStatus("Trying standard browser playback...");
+          video.src=streamUrl; video.load();
+        }});
+      </script>
     </body>
     </html>
     """
-
     return HTMLResponse(content=html)
 
 
@@ -530,18 +654,44 @@ async def stream_response(unique_id: str, request: Request):
 
     is_mkv = extension == ".mkv" or "matroska" in mime_type
 
-    # MKV is not reliably playable in common browsers. Prepare an MP4 once,
-    # then serve its byte ranges from the cached converted file.
+    # MKV files are converted progressively: Telegram chunks go directly
+    # into FFmpeg and fragmented MP4 bytes are returned as soon as available.
     if is_mkv:
-        final_path = await prepare_mkv_mp4(unique_id, message, original_name)
-        actual_size = final_path.stat().st_size
         download_name = f"{Path(original_name).stem}.mp4"
-        source_kind = "local"
-    else:
-        # MP4 files are streamed directly from Telegram in aligned chunks.
-        actual_size = file_size
-        download_name = original_name
-        source_kind = "telegram"
+
+        if request.method == "HEAD":
+            return Response(
+                status_code=200,
+                media_type="video/mp4",
+                headers={
+                    "Cache-Control": "no-store",
+                    "Accept-Ranges": "none",
+                    "Content-Disposition": f'inline; filename="{download_name}"',
+                },
+            )
+
+        body = progressive_mkv_chunks(message, unique_id, original_name)
+        logger.info(
+            "Opening progressive MKV response: id=%s file_size=%.1f MB",
+            unique_id,
+            file_size / (1024 * 1024),
+        )
+        return StreamingResponse(
+            body,
+            status_code=200,
+            media_type="video/mp4",
+            headers={
+                "Cache-Control": "no-store",
+                "Accept-Ranges": "none",
+                "Content-Disposition": f'inline; filename="{download_name}"',
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    # MP4 files remain streamed directly from Telegram with HTTP byte ranges.
+    actual_size = file_size
+    download_name = original_name
+    source_kind = "telegram"
 
     range_header = request.headers.get("range")
 
@@ -595,6 +745,33 @@ async def stream_video(unique_id: str, request: Request):
     return await stream_response(unique_id, request)
 
 
+# ==================== TEMPORARY STORAGE CHECK ====================
+
+@app.get("/storage-check")
+async def storage_check(required_gb: float = 0.0):
+    """Report current temporary disk space without changing any files."""
+    if required_gb < 0:
+        raise HTTPException(status_code=400, detail="required_gb cannot be negative")
+
+    storage_path = tempfile.gettempdir()
+    usage = shutil.disk_usage(storage_path)
+    required_bytes = int(required_gb * (1024 ** 3))
+    enough_space = usage.free >= required_bytes
+
+    return {
+        "status": "enough_space" if enough_space else "insufficient_space",
+        "path": storage_path,
+        "total_bytes": usage.total,
+        "used_bytes": usage.used,
+        "free_bytes": usage.free,
+        "total_gb": round(usage.total / (1024 ** 3), 2),
+        "used_gb": round(usage.used / (1024 ** 3), 2),
+        "free_gb": round(usage.free / (1024 ** 3), 2),
+        "required_gb": required_gb,
+        "enough_space": enough_space
+    }
+
+
 # ==================== HEALTH CHECK ====================
 
 @app.get("/health")
@@ -604,5 +781,5 @@ async def health():
         "database": "connected" if db.client else "disconnected",
         "bot": "connected" if bot and bot.is_connected else "disconnected",
         "ffmpeg": bool(shutil.which("ffmpeg")),
-        "streaming": "HTTP Range enabled"
+        "streaming": "MP4 HTTP Range; MKV progressive fragmented MP4 with duration-aware MSE player"
     }
