@@ -37,8 +37,8 @@ TELEGRAM_CHUNK_SIZE = 1024 * 1024
 # Fetch 8 MiB (8 chunks) per Telegram call so range requests hit RAM cache
 READAHEAD_CHUNKS = 8
 
-# Inspect up to 4 MiB of MKV header bytes in memory to detect audio/subtitle tracks
-MKV_HEADER_INSPECT_BYTES = 4 * 1024 * 1024
+# Inspect up to 16 MiB of MKV header bytes in memory to detect audio/subtitle tracks
+MKV_HEADER_INSPECT_BYTES = 16 * 1024 * 1024
 
 # Session directory only (no media files downloaded to disk)
 SESSION_DIR = Path(tempfile.gettempdir()) / "mawaflix_stream_session"
@@ -184,7 +184,7 @@ def _parse_track_entry(entry_bytes: bytes, fallback_index: int) -> dict | None:
         if elem_id is None:
             break
         size, after_size = _read_ebml_vint(entry_bytes, after_id, mask_width=True)
-        if size is None or after_size + size > end:
+        if size is None or size < 0 or after_size + size > end:
             break
 
         payload = entry_bytes[after_size:after_size + size]
@@ -223,67 +223,61 @@ def _parse_track_entry(entry_bytes: bytes, fallback_index: int) -> dict | None:
     }
 
 
-def _parse_tracks_container(tracks_bytes: bytes) -> dict:
-    """Parse Matroska Tracks element (0x1654AE6B) into audio and subtitle track lists."""
-    audio_tracks = []
-    subtitle_tracks = []
+def _looks_like_track_entry(payload: bytes) -> bool:
+    """Check if payload contains a TrackType element (0x83) with value 2 (audio) or 17 (subtitle)."""
     pos = 0
-    end = len(tracks_bytes)
-    entry_idx = 0
-
+    end = len(payload)
     while pos < end:
-        elem_id, after_id = _read_ebml_vint(tracks_bytes, pos, mask_width=False)
+        elem_id, after_id = _read_ebml_vint(payload, pos, mask_width=False)
         if elem_id is None:
             break
-        size, after_size = _read_ebml_vint(tracks_bytes, after_id, mask_width=True)
-        if size is None or after_size + size > end:
+        size, after_size = _read_ebml_vint(payload, after_id, mask_width=True)
+        if size is None or size < 0 or after_size + size > end:
             break
-
-        payload = tracks_bytes[after_size:after_size + size]
+        val_bytes = payload[after_size:after_size + size]
+        if elem_id == 0x83 and _read_ebml_uint(val_bytes) in (2, 17):
+            return True
         pos = after_size + size
+    return False
 
-        if elem_id == 0xAE:  # TrackEntry
-            parsed = _parse_track_entry(payload, entry_idx)
-            entry_idx += 1
-            if parsed:
-                if parsed["kind"] == "audio":
-                    audio_tracks.append(parsed)
-                else:
-                    subtitle_tracks.append(parsed)
+
+def parse_mkv_tracks_from_bytes(header_bytes: bytes) -> dict:
+    """Scan MKV/EBML bytes for TrackEntry (0xAE) elements and extract audio/subtitle tracks."""
+    if not header_bytes or len(header_bytes) < 16:
+        return {"audio_tracks": [], "subtitle_tracks": []}
+
+    audio_tracks = []
+    subtitle_tracks = []
+    seen_entry_offsets = set()
+
+    pos = 0
+    limit = len(header_bytes) - 2
+    entry_idx = 0
+
+    while pos < limit:
+        if header_bytes[pos] == 0xAE:
+            elem_id, after_id = _read_ebml_vint(header_bytes, pos, mask_width=False)
+            if elem_id == 0xAE:
+                size, after_size = _read_ebml_vint(header_bytes, after_id, mask_width=True)
+                if size is not None and 4 <= size <= 65536 and after_size + size <= len(header_bytes):
+                    payload = header_bytes[after_size:after_size + size]
+                    if _looks_like_track_entry(payload) and pos not in seen_entry_offsets:
+                        seen_entry_offsets.add(pos)
+                        parsed = _parse_track_entry(payload, entry_idx)
+                        entry_idx += 1
+                        if parsed:
+                            if parsed["kind"] == "audio":
+                                audio_tracks.append(parsed)
+                            else:
+                                subtitle_tracks.append(parsed)
+                        pos = after_size + size
+                        continue
+        pos += 1
 
     return {
         "audio_tracks": audio_tracks,
         "subtitle_tracks": subtitle_tracks,
     }
-
-
-def parse_mkv_tracks_from_bytes(header_bytes: bytes) -> dict:
-    """Scan initial MKV/EBML bytes for the Tracks element (0x1654AE6B) and extract tracks."""
-    if not header_bytes or len(header_bytes) < 16:
-        return {"audio_tracks": [], "subtitle_tracks": []}
-
-    # EBML header magic is 0x1A45DFA3
-    if not header_bytes.startswith(b"\x1a\x45\xdf\xa3"):
-        return {"audio_tracks": [], "subtitle_tracks": []}
-
-    tracks_marker = b"\x16\x54\xae\x6b"
-    search_from = 0
-    while True:
-        found = header_bytes.find(tracks_marker, search_from)
-        if found == -1:
-            break
-
-        elem_id, after_id = _read_ebml_vint(header_bytes, found, mask_width=False)
-        if elem_id == 0x1654AE6B:
-            size, after_size = _read_ebml_vint(header_bytes, after_id, mask_width=True)
-            if size is not None and size > 0 and after_size + size <= len(header_bytes):
-                return _parse_tracks_container(header_bytes[after_size:after_size + size])
-            if size is not None and size > 0:
-                return _parse_tracks_container(header_bytes[after_size:])
-
-        search_from = found + 1
-
-    return {"audio_tracks": [], "subtitle_tracks": []}
 
 
 # ==================== TELEGRAM CHUNK LRU CACHE & PREFETCH ====================
@@ -570,9 +564,10 @@ async def detect_media_tracks(unique_id: str, message, file_size: int, is_mkv: b
         "subtitle_tracks": parsed["subtitle_tracks"],
         "source": "mkv_header",
     }
-    if len(mkv_tracks_cache) > 512:
-        mkv_tracks_cache.pop(next(iter(mkv_tracks_cache)))
-    mkv_tracks_cache[unique_id] = result
+    if result["audio_tracks"] or result["subtitle_tracks"]:
+        if len(mkv_tracks_cache) > 512:
+            mkv_tracks_cache.pop(next(iter(mkv_tracks_cache)))
+        mkv_tracks_cache[unique_id] = result
     return result
 
 
