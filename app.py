@@ -259,7 +259,7 @@ def parse_mkv_tracks_from_bytes(header_bytes: bytes) -> dict:
             elem_id, after_id = _read_ebml_vint(header_bytes, pos, mask_width=False)
             if elem_id == 0xAE:
                 size, after_size = _read_ebml_vint(header_bytes, after_id, mask_width=True)
-                if size is not None and 4 <= size <= 65536 and after_size + size <= len(header_bytes):
+                if size is not None and 4 <= size <= 1048576 and after_size + size <= len(header_bytes):
                     payload = header_bytes[after_size:after_size + size]
                     if _looks_like_track_entry(payload) and pos not in seen_entry_offsets:
                         seen_entry_offsets.add(pos)
@@ -1003,9 +1003,9 @@ async def show_page(unique_id: str, request: Request):
                 </div>
 
                 <div class="actions">
-                    <a class="btn primary" href="{escape(download_url)}">Download File</a>
-                    <a class="btn" href="{escape(vlc_url)}">Open in VLC</a>
-                    <a class="btn" href="{escape(mx_intent_url)}">Open in MX Player</a>
+                    <a class="btn primary" id="download-btn" href="{escape(download_url)}">Download File</a>
+                    <a class="btn" id="vlc-btn" href="{escape(vlc_url)}">Open in VLC</a>
+                    <a class="btn" id="mx-btn" href="{escape(mx_intent_url)}">Open in MX Player</a>
                     <button type="button" class="btn" id="copy-link-btn">Copy Watch Link</button>
                 </div>
                 <p class="status-bar" id="player-status">Ready for playback</p>
@@ -1017,12 +1017,19 @@ async def show_page(unique_id: str, request: Request):
             const video = document.getElementById("video-player");
             const status = document.getElementById("player-status");
             const copyBtn = document.getElementById("copy-link-btn");
+            const vlcBtn = document.getElementById("vlc-btn");
+            const mxBtn = document.getElementById("mx-btn");
             const aspectSelect = document.getElementById("aspect-select");
             const audioSelect = document.getElementById("audio-select");
             const subtitleSelect = document.getElementById("subtitle-select");
 
             let detectedAudioTracks = [];
             let detectedSubtitleTracks = [];
+
+            function setExternalPlayerHighlight(active) {{
+                if (vlcBtn) vlcBtn.classList.toggle("primary", active);
+                if (mxBtn) mxBtn.classList.toggle("primary", active);
+            }}
 
             aspectSelect.addEventListener("change", () => {{
                 video.classList.remove("ratio-fill", "ratio-21-9", "ratio-4-3");
@@ -1108,14 +1115,17 @@ async def show_page(unique_id: str, request: Request):
                     for (let i = 0; i < video.audioTracks.length; i++) {{
                         video.audioTracks[i].enabled = (i === targetIdx);
                     }}
+                    setExternalPlayerHighlight(false);
                     status.textContent = `Switched browser audio to: ${{selectedOpt.textContent}}`;
                     return;
                 }}
 
                 const idx = Number(audioSelect.value);
                 if (idx > 0) {{
-                    status.textContent = `Selected "${{selectedOpt.textContent}}". Browser HTML5 cannot switch raw MKV audio tracks directly—tap "Open in VLC" or "Open in MX Player" to play with that audio track.`;
+                    setExternalPlayerHighlight(true);
+                    status.textContent = `Selected "${{selectedOpt.textContent}}" — tap "Open in VLC" or "Open in MX Player" to switch audio tracks smoothly.`;
                 }} else {{
+                    setExternalPlayerHighlight(false);
                     status.textContent = `Playing default audio track (${{selectedOpt.textContent}})`;
                 }}
             }});
@@ -1136,9 +1146,11 @@ async def show_page(unique_id: str, request: Request):
                 }}
 
                 if (subtitleSelect.value === "off") {{
+                    setExternalPlayerHighlight(false);
                     status.textContent = "Subtitles: Off";
                 }} else {{
-                    status.textContent = `Selected "${{subtitleSelect.options[subtitleSelect.selectedIndex].text}}". Use VLC or MX Player to display embedded MKV subtitles.`;
+                    setExternalPlayerHighlight(true);
+                    status.textContent = `Selected "${{subtitleSelect.options[subtitleSelect.selectedIndex].text}}" — open in VLC or MX Player for embedded MKV subtitles.`;
                 }}
             }});
 
