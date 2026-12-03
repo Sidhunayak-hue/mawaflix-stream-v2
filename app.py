@@ -516,7 +516,7 @@ async def telegram_range_chunks(message, start: int, end: int, file_size: int):
 
 
 async def ffmpeg_audio_stream_chunks(message, file_size: int, audio_idx: int):
-    """Pipe Telegram media into ffmpeg to select audio stream `0:a:<audio_idx>` as fragmented MP4."""
+    """Pipe Telegram media into ffmpeg to select audio stream `0:a:<audio_idx>` from the beginning."""
     if not FFMPEG_BIN:
         raise RuntimeError("ffmpeg binary not found")
 
@@ -1147,7 +1147,7 @@ async def show_page(unique_id: str, request: Request):
                 if (mxBtn) mxBtn.classList.toggle("primary", active);
             }}
 
-            function applyVideoSrc(url, mime, shouldPlay = false) {{
+            function startFromBeginning(url, mime, shouldPlay = true) {{
                 const sourceEl = video.querySelector("source");
                 if (sourceEl) {{
                     sourceEl.src = url;
@@ -1155,6 +1155,12 @@ async def show_page(unique_id: str, request: Request):
                 }}
                 video.src = url;
                 video.load();
+
+                video.addEventListener("loadedmetadata", function onMeta() {{
+                    video.removeEventListener("loadedmetadata", onMeta);
+                    try {{ video.currentTime = 0; }} catch (_) {{}}
+                    updateDurationDisplay();
+                }});
 
                 if (shouldPlay) {{
                     video.addEventListener("canplay", function onCanPlay() {{
@@ -1261,22 +1267,24 @@ async def show_page(unique_id: str, request: Request):
                 if (inPageAudioSwitch) {{
                     if (idx === 0) {{
                         setExternalPlayerHighlight(false);
-                        status.textContent = `Switched back to default stream (${{selectedOpt.textContent}})`;
-                        applyVideoSrc(baseStreamUrl, sourceMime, shouldPlay);
+                        status.textContent = totalLabel
+                            ? `Playing "${{selectedOpt.textContent}}" from beginning (Full length: ${{totalLabel}})`
+                            : `Playing "${{selectedOpt.textContent}}" from beginning`;
+                        startFromBeginning(baseStreamUrl, sourceMime, shouldPlay);
                     }} else {{
                         setExternalPlayerHighlight(false);
                         status.textContent = totalLabel
-                            ? `Switched to "${{selectedOpt.textContent}}" (Total length: ${{totalLabel}})`
-                            : `Switched to "${{selectedOpt.textContent}}"`;
-                        applyVideoSrc(`${{baseStreamUrl}}?audio=${{encodeURIComponent(String(idx))}}`, "video/mp4", shouldPlay);
+                            ? `Playing "${{selectedOpt.textContent}}" from beginning (Full length: ${{totalLabel}})`
+                            : `Playing "${{selectedOpt.textContent}}" from beginning`;
+                        startFromBeginning(`${{baseStreamUrl}}?audio=${{encodeURIComponent(String(idx))}}`, "video/mp4", shouldPlay);
                     }}
                 }} else if (idx > 0) {{
                     setExternalPlayerHighlight(true);
                     status.textContent = `Selected "${{selectedOpt.textContent}}" — ffmpeg isn't installed on server; tap "Open in VLC" or "Open in MX Player" to switch audio tracks.`;
                 }} else {{
                     setExternalPlayerHighlight(false);
-                    applyVideoSrc(baseStreamUrl, sourceMime, shouldPlay);
-                    status.textContent = `Playing default audio track (${{selectedOpt.textContent}})`;
+                    startFromBeginning(baseStreamUrl, sourceMime, shouldPlay);
+                    status.textContent = `Playing default audio track (${{selectedOpt.textContent}}) from beginning`;
                 }}
             }});
 
