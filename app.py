@@ -173,18 +173,19 @@ def _evict_cache_entries(protect_id: str | None = None):
     """Remove expired entries and enforce MAX_CACHE_BYTES using oldest-first eviction."""
     now = time.time()
 
-    # Prune missing files and expired entries
     for uid, (cached_path, last_used) in list(mkv_cache.items()):
         if not cached_path.is_file():
             _remove_cache_entry(uid, cached_path)
         elif now - last_used > MKV_CACHE_TTL and uid != protect_id:
             _remove_cache_entry(uid, cached_path)
 
-    # Also clean orphan files in CACHE_DIR not tracked in mkv_cache
     tracked_paths = {p.resolve() for p, _ in mkv_cache.values()}
     if CACHE_DIR.is_dir():
         for entry in CACHE_DIR.iterdir():
             if entry.is_file() and entry.resolve() not in tracked_paths:
+                # Keep Pyrogram session files in CACHE_DIR intact
+                if entry.suffix in {".session", ".session-journal"}:
+                    continue
                 try:
                     entry.unlink(missing_ok=True)
                 except Exception:
@@ -201,7 +202,6 @@ def _evict_cache_entries(protect_id: str | None = None):
     if total_bytes <= MAX_CACHE_BYTES:
         return
 
-    # Evict oldest-used entries first until within budget
     ordered = sorted(mkv_cache.items(), key=lambda item: item[1][1])
     for uid, (cached_path, _) in ordered:
         if total_bytes <= MAX_CACHE_BYTES:
@@ -394,7 +394,8 @@ async def lifespan(app: FastAPI):
         name="mawaflix_stream_v3",
         api_id=Config.API_ID,
         api_hash=Config.API_HASH,
-        bot_token=Config.BOT_TOKEN
+        bot_token=Config.BOT_TOKEN,
+        workdir=str(CACHE_DIR),
     )
 
     @bot.on_message(filters.private, group=-1)
@@ -498,7 +499,7 @@ app = FastAPI(
 
 # ==================== HOME ====================
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 async def home():
     return {
         "project": "MAWAFLIX STREAM V3",
