@@ -427,8 +427,8 @@ async def show_page(unique_id: str, request: Request):
     if is_mkv:
         mkv_banner = (
             '<p class="mkv-tip">⚠️ MKV or non-browser codecs (like HEVC/AC3/DTS) may not play '
-            "in all web browsers. Use <strong>Open in VLC</strong>, <strong>Open in MX Player</strong>, "
-            "or <strong>Download</strong> for best playback.</p>"
+            "in all web browsers. If time-skipping in VLC freezes the picture while the timer moves, "
+            "use <strong>Download</strong> for smooth seeking.</p>"
         )
 
     html = f"""
