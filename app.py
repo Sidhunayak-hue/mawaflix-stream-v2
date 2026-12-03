@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from pyrogram import Client, filters
 from pyrogram.errors import FloodWait
 
@@ -37,6 +37,9 @@ TELEGRAM_CHUNK_SIZE = 1024 * 1024
 # Fetch 8 MiB (8 chunks) per Telegram call so range requests hit RAM cache
 READAHEAD_CHUNKS = 8
 
+# Inspect up to 4 MiB of MKV header bytes in memory to detect audio/subtitle tracks
+MKV_HEADER_INSPECT_BYTES = 4 * 1024 * 1024
+
 # Session directory only (no media files downloaded to disk)
 SESSION_DIR = Path(tempfile.gettempdir()) / "mawaflix_stream_session"
 SESSION_DIR.mkdir(parents=True, exist_ok=True)
@@ -47,6 +50,9 @@ chunk_cache: OrderedDict[tuple[int, int, int], bytes] = OrderedDict()
 chunk_cache_bytes = 0
 chunk_cache_lock = asyncio.Lock()
 
+# Cache parsed MKV track lists in memory: unique_id -> dict
+mkv_tracks_cache: dict[str, dict] = {}
+
 # Serialize bot.stream_media() calls so concurrent HTTP 206 range requests
 # never collide on Pyrogram's shared DC4 media session.
 telegram_stream_lock = asyncio.Lock()
@@ -55,6 +61,42 @@ active_prefetch_keys: set[tuple[int, int, int]] = set()
 # Track temporary Telegram FloodWait cooldown (monotonic timestamp)
 telegram_flood_until: float = 0.0
 MAX_AUTO_FLOOD_WAIT_SECONDS = 180
+
+LANG_NAMES = {
+    "eng": "English",
+    "en": "English",
+    "hin": "Hindi",
+    "hi": "Hindi",
+    "tel": "Telugu",
+    "te": "Telugu",
+    "tam": "Tamil",
+    "ta": "Tamil",
+    "mal": "Malayalam",
+    "ml": "Malayalam",
+    "kan": "Kannada",
+    "kn": "Kannada",
+    "ben": "Bengali",
+    "bn": "Bengali",
+    "mar": "Marathi",
+    "mr": "Marathi",
+    "guj": "Gujarati",
+    "gu": "Gujarati",
+    "pan": "Punjabi",
+    "pa": "Punjabi",
+    "kor": "Korean",
+    "ko": "Korean",
+    "jpn": "Japanese",
+    "ja": "Japanese",
+    "spa": "Spanish",
+    "es": "Spanish",
+    "fre": "French",
+    "fra": "French",
+    "fr": "French",
+    "ger": "German",
+    "deu": "German",
+    "de": "German",
+    "und": "Undetermined",
+}
 
 
 def _cleanup_session_dir(directory: Path):
@@ -74,6 +116,174 @@ def _cleanup_session_dir(directory: Path):
 
     if removed:
         logger.info("Cleaned %s stale session/temp file(s) from %s", removed, directory)
+
+
+# ==================== EBML / MKV TRACK PARSER (ZERO DISK) ====================
+
+def _read_ebml_vint(buf: bytes, pos: int, mask_width: bool = False):
+    """Read an EBML variable-length integer. Returns (value, next_pos) or (None, pos)."""
+    if pos >= len(buf):
+        return None, pos
+
+    first = buf[pos]
+    if first == 0:
+        return None, pos + 1
+
+    length = 1
+    mask = 0x80
+    while length <= 8 and not (first & mask):
+        length += 1
+        mask >>= 1
+
+    if length > 8 or pos + length > len(buf):
+        return None, len(buf)
+
+    val = (first & (mask - 1)) if mask_width else first
+    for i in range(1, length):
+        val = (val << 8) | buf[pos + i]
+
+    return val, pos + length
+
+
+def _read_ebml_uint(data: bytes) -> int:
+    val = 0
+    for b in data:
+        val = (val << 8) | b
+    return val
+
+
+def _format_lang_label(lang_code: str | None, track_name: str | None, track_num: int, fallback: str) -> str:
+    code = (lang_code or "").strip().lower()
+    lang_title = LANG_NAMES.get(code)
+    clean_name = (track_name or "").strip()
+
+    if lang_title and clean_name:
+        return f"{lang_title} ({clean_name})"
+    if lang_title:
+        return lang_title
+    if clean_name:
+        return clean_name
+    if code and code != "und":
+        return code.upper()
+    return f"{fallback} #{track_num}"
+
+
+def _parse_track_entry(entry_bytes: bytes, fallback_index: int) -> dict | None:
+    """Parse a single Matroska TrackEntry element."""
+    pos = 0
+    end = len(entry_bytes)
+
+    track_num = fallback_index
+    track_type = None
+    codec_id = None
+    language = None
+    name = None
+
+    while pos < end:
+        elem_id, after_id = _read_ebml_vint(entry_bytes, pos, mask_width=False)
+        if elem_id is None:
+            break
+        size, after_size = _read_ebml_vint(entry_bytes, after_id, mask_width=True)
+        if size is None or after_size + size > end:
+            break
+
+        payload = entry_bytes[after_size:after_size + size]
+        pos = after_size + size
+
+        if elem_id == 0xD7:  # TrackNumber
+            track_num = _read_ebml_uint(payload)
+        elif elem_id == 0x83:  # TrackType (1=video, 2=audio, 17=subtitle)
+            track_type = _read_ebml_uint(payload)
+        elif elem_id == 0x86:  # CodecID
+            codec_id = payload.decode("utf-8", errors="ignore").strip()
+        elif elem_id == 0x22B59C:  # Language (3-letter ISO 639-2)
+            language = payload.rstrip(b"\x00").decode("ascii", errors="ignore").strip()
+        elif elem_id == 0x536E:  # Name
+            name = payload.rstrip(b"\x00").decode("utf-8", errors="ignore").strip()
+
+    if track_type not in (2, 17):
+        return None
+
+    kind = "audio" if track_type == 2 else "subtitle"
+    label = _format_lang_label(
+        lang_code=language,
+        track_name=name,
+        track_num=track_num,
+        fallback="Audio" if kind == "audio" else "Subtitle"
+    )
+
+    return {
+        "index": fallback_index,
+        "track_number": track_num,
+        "kind": kind,
+        "language": language or "",
+        "name": name or "",
+        "codec": codec_id or "",
+        "label": label,
+    }
+
+
+def _parse_tracks_container(tracks_bytes: bytes) -> dict:
+    """Parse Matroska Tracks element (0x1654AE6B) into audio and subtitle track lists."""
+    audio_tracks = []
+    subtitle_tracks = []
+    pos = 0
+    end = len(tracks_bytes)
+    entry_idx = 0
+
+    while pos < end:
+        elem_id, after_id = _read_ebml_vint(tracks_bytes, pos, mask_width=False)
+        if elem_id is None:
+            break
+        size, after_size = _read_ebml_vint(tracks_bytes, after_id, mask_width=True)
+        if size is None or after_size + size > end:
+            break
+
+        payload = tracks_bytes[after_size:after_size + size]
+        pos = after_size + size
+
+        if elem_id == 0xAE:  # TrackEntry
+            parsed = _parse_track_entry(payload, entry_idx)
+            entry_idx += 1
+            if parsed:
+                if parsed["kind"] == "audio":
+                    audio_tracks.append(parsed)
+                else:
+                    subtitle_tracks.append(parsed)
+
+    return {
+        "audio_tracks": audio_tracks,
+        "subtitle_tracks": subtitle_tracks,
+    }
+
+
+def parse_mkv_tracks_from_bytes(header_bytes: bytes) -> dict:
+    """Scan initial MKV/EBML bytes for the Tracks element (0x1654AE6B) and extract tracks."""
+    if not header_bytes or len(header_bytes) < 16:
+        return {"audio_tracks": [], "subtitle_tracks": []}
+
+    # EBML header magic is 0x1A45DFA3
+    if not header_bytes.startswith(b"\x1a\x45\xdf\xa3"):
+        return {"audio_tracks": [], "subtitle_tracks": []}
+
+    tracks_marker = b"\x16\x54\xae\x6b"
+    search_from = 0
+    while True:
+        found = header_bytes.find(tracks_marker, search_from)
+        if found == -1:
+            break
+
+        elem_id, after_id = _read_ebml_vint(header_bytes, found, mask_width=False)
+        if elem_id == 0x1654AE6B:
+            size, after_size = _read_ebml_vint(header_bytes, after_id, mask_width=True)
+            if size is not None and size > 0 and after_size + size <= len(header_bytes):
+                return _parse_tracks_container(header_bytes[after_size:after_size + size])
+            if size is not None and size > 0:
+                return _parse_tracks_container(header_bytes[after_size:])
+
+        search_from = found + 1
+
+    return {"audio_tracks": [], "subtitle_tracks": []}
 
 
 # ==================== TELEGRAM CHUNK LRU CACHE & PREFETCH ====================
@@ -299,7 +509,7 @@ async def telegram_range_chunks(message, start: int, end: int, file_size: int):
         )
 
 
-# ==================== MEDIA RESOLUTION HELPER ====================
+# ==================== MEDIA RESOLUTION & TRACK INSPECTION ====================
 
 async def resolve_media_context(unique_id: str):
     if not bot or not bot.is_connected:
@@ -338,6 +548,32 @@ async def resolve_media_context(unique_id: str):
     is_mkv = Path(original_name).suffix.lower() == ".mkv" or "matroska" in (raw_mime or "").lower()
 
     return message, media, file_size, original_name, raw_mime, is_mkv
+
+
+async def detect_media_tracks(unique_id: str, message, file_size: int, is_mkv: bool) -> dict:
+    if unique_id in mkv_tracks_cache:
+        return mkv_tracks_cache[unique_id]
+
+    if not is_mkv:
+        result = {"audio_tracks": [], "subtitle_tracks": [], "source": "container"}
+        mkv_tracks_cache[unique_id] = result
+        return result
+
+    inspect_end = min(file_size - 1, MKV_HEADER_INSPECT_BYTES - 1)
+    buf = bytearray()
+    async for piece in telegram_range_chunks(message, 0, inspect_end, file_size):
+        buf.extend(piece)
+
+    parsed = parse_mkv_tracks_from_bytes(bytes(buf))
+    result = {
+        "audio_tracks": parsed["audio_tracks"],
+        "subtitle_tracks": parsed["subtitle_tracks"],
+        "source": "mkv_header",
+    }
+    if len(mkv_tracks_cache) > 512:
+        mkv_tracks_cache.pop(next(iter(mkv_tracks_cache)))
+    mkv_tracks_cache[unique_id] = result
+    return result
 
 
 # ==================== FASTAPI LIFESPAN ====================
@@ -466,6 +702,15 @@ async def home():
         "status": "running",
         "phase": 3
     }
+
+
+# ==================== TRACKS ENDPOINT ====================
+
+@app.get("/tracks/{unique_id}")
+async def get_tracks(unique_id: str):
+    message, _, file_size, _, _, is_mkv = await resolve_media_context(unique_id)
+    tracks = await detect_media_tracks(unique_id, message, file_size, is_mkv)
+    return JSONResponse(content=tracks)
 
 
 # ==================== SHOW PAGE ====================
@@ -750,7 +995,7 @@ async def show_page(unique_id: str, request: Request):
                     <div class="control-box">
                         <label class="control-label" for="audio-select">Audio Language</label>
                         <select id="audio-select" class="ctrl-select">
-                            <option value="">Default Track</option>
+                            <option value="">Detecting audio tracks...</option>
                         </select>
                     </div>
 
@@ -773,12 +1018,16 @@ async def show_page(unique_id: str, request: Request):
         </main>
         <footer>TM MAWA FLIX STREAM</footer>
         <script>
+            const uniqueId = {quote(unique_id)!r};
             const video = document.getElementById("video-player");
             const status = document.getElementById("player-status");
             const copyBtn = document.getElementById("copy-link-btn");
             const aspectSelect = document.getElementById("aspect-select");
             const audioSelect = document.getElementById("audio-select");
             const subtitleSelect = document.getElementById("subtitle-select");
+
+            let detectedAudioTracks = [];
+            let detectedSubtitleTracks = [];
 
             aspectSelect.addEventListener("change", () => {{
                 video.classList.remove("ratio-fill", "ratio-21-9", "ratio-4-3");
@@ -788,21 +1037,37 @@ async def show_page(unique_id: str, request: Request):
                 status.textContent = `Aspect ratio: ${{aspectSelect.options[aspectSelect.selectedIndex].text}}`;
             }});
 
-            function syncTracks() {{
+            function renderAudioOptions() {{
                 if (video.audioTracks && video.audioTracks.length > 0) {{
                     audioSelect.innerHTML = "";
                     for (let i = 0; i < video.audioTracks.length; i++) {{
                         const tr = video.audioTracks[i];
                         const opt = document.createElement("option");
                         opt.value = String(i);
+                        opt.dataset.native = "1";
                         opt.textContent = tr.label || tr.language || `Audio Track ${{i + 1}}`;
                         if (tr.enabled) opt.selected = true;
                         audioSelect.appendChild(opt);
                     }}
-                }} else {{
-                    audioSelect.innerHTML = '<option value="">Default (Use VLC/MX for MKV audio)</option>';
+                    return;
                 }}
 
+                if (detectedAudioTracks.length > 0) {{
+                    audioSelect.innerHTML = "";
+                    detectedAudioTracks.forEach((tr, idx) => {{
+                        const opt = document.createElement("option");
+                        opt.value = String(idx);
+                        opt.dataset.native = "0";
+                        opt.textContent = tr.label + (idx === 0 ? " (Default)" : "");
+                        if (idx === 0) opt.selected = true;
+                        audioSelect.appendChild(opt);
+                    }});
+                }} else {{
+                    audioSelect.innerHTML = '<option value="">Default Track (Use VLC/MX for MKV)</option>';
+                }}
+            }}
+
+            function renderSubtitleOptions() {{
                 subtitleSelect.innerHTML = '<option value="off">Off</option>';
                 if (video.textTracks && video.textTracks.length > 0) {{
                     for (let i = 0; i < video.textTracks.length; i++) {{
@@ -815,33 +1080,77 @@ async def show_page(unique_id: str, request: Request):
                             subtitleSelect.appendChild(opt);
                         }}
                     }}
+                }} else if (detectedSubtitleTracks.length > 0) {{
+                    detectedSubtitleTracks.forEach((tr, idx) => {{
+                        const opt = document.createElement("option");
+                        opt.value = `mkv-${{idx}}`;
+                        opt.textContent = `${{tr.label}} (MKV)`;
+                        subtitleSelect.appendChild(opt);
+                    }});
+                }}
+            }}
+
+            async function loadDetectedTracks() {{
+                try {{
+                    const res = await fetch(`/tracks/${{encodeURIComponent(uniqueId)}}`);
+                    if (!res.ok) return;
+                    const data = await res.json();
+                    detectedAudioTracks = Array.isArray(data.audio_tracks) ? data.audio_tracks : [];
+                    detectedSubtitleTracks = Array.isArray(data.subtitle_tracks) ? data.subtitle_tracks : [];
+                    renderAudioOptions();
+                    renderSubtitleOptions();
+                }} catch (_) {{
+                    renderAudioOptions();
                 }}
             }}
 
             audioSelect.addEventListener("change", () => {{
-                if (!video.audioTracks || audioSelect.value === "") return;
-                const targetIdx = Number(audioSelect.value);
-                for (let i = 0; i < video.audioTracks.length; i++) {{
-                    video.audioTracks[i].enabled = (i === targetIdx);
+                const selectedOpt = audioSelect.options[audioSelect.selectedIndex];
+                if (!selectedOpt) return;
+
+                if (video.audioTracks && video.audioTracks.length > 0 && selectedOpt.dataset.native === "1") {{
+                    const targetIdx = Number(audioSelect.value);
+                    for (let i = 0; i < video.audioTracks.length; i++) {{
+                        video.audioTracks[i].enabled = (i === targetIdx);
+                    }}
+                    status.textContent = `Switched browser audio to: ${{selectedOpt.textContent}}`;
+                    return;
                 }}
-                status.textContent = `Audio switched to: ${{audioSelect.options[audioSelect.selectedIndex].text}}`;
+
+                const idx = Number(audioSelect.value);
+                if (idx > 0) {{
+                    status.textContent = `Selected "${{selectedOpt.textContent}}". Browser HTML5 cannot switch raw MKV audio tracks directly—tap "Open in VLC" or "Open in MX Player" to play with that audio track.`;
+                }} else {{
+                    status.textContent = `Playing default audio track (${{selectedOpt.textContent}})`;
+                }}
             }});
 
             subtitleSelect.addEventListener("change", () => {{
-                if (!video.textTracks) return;
-                for (let i = 0; i < video.textTracks.length; i++) {{
-                    video.textTracks[i].mode = "disabled";
-                }}
-                if (subtitleSelect.value !== "off") {{
-                    const idx = Number(subtitleSelect.value);
-                    if (video.textTracks[idx]) {{
-                        video.textTracks[idx].mode = "showing";
+                if (video.textTracks && video.textTracks.length > 0 && !subtitleSelect.value.startsWith("mkv-")) {{
+                    for (let i = 0; i < video.textTracks.length; i++) {{
+                        video.textTracks[i].mode = "disabled";
                     }}
+                    if (subtitleSelect.value !== "off") {{
+                        const idx = Number(subtitleSelect.value);
+                        if (video.textTracks[idx]) {{
+                            video.textTracks[idx].mode = "showing";
+                        }}
+                    }}
+                    status.textContent = `Subtitles: ${{subtitleSelect.options[subtitleSelect.selectedIndex].text}}`;
+                    return;
                 }}
-                status.textContent = `Subtitles: ${{subtitleSelect.options[subtitleSelect.selectedIndex].text}}`;
+
+                if (subtitleSelect.value === "off") {{
+                    status.textContent = "Subtitles: Off";
+                }} else {{
+                    status.textContent = `Selected "${{subtitleSelect.options[subtitleSelect.selectedIndex].text}}". Use VLC or MX Player to display embedded MKV subtitles.`;
+                }}
             }});
 
-            video.addEventListener("loadedmetadata", syncTracks);
+            video.addEventListener("loadedmetadata", () => {{
+                renderAudioOptions();
+                renderSubtitleOptions();
+            }});
             video.addEventListener("waiting", () => {{ status.textContent = "Buffering stream..."; }});
             video.addEventListener("playing", () => {{ status.textContent = "Playing stream"; }});
             video.addEventListener("error", () => {{
@@ -857,6 +1166,8 @@ async def show_page(unique_id: str, request: Request):
                     status.textContent = "Copy URL from browser address bar.";
                 }}
             }});
+
+            loadDetectedTracks();
         </script>
     </body>
     </html>
