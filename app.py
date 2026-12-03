@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from pyrogram import Client, filters
 
 from config import Config
@@ -31,14 +31,16 @@ bot = None
 # Pyrogram/Pyrofork streams Telegram files in chunks of up to 1 MiB.
 TELEGRAM_CHUNK_SIZE = 1024 * 1024
 
-# MKV files need a browser-compatible MP4 container. Converted files are
-# cached on ephemeral disk with TTL and byte-budget eviction.
+# Cache & 4 GB safeguard settings
 CACHE_DIR = Path(tempfile.gettempdir()) / "mawaflix_stream_cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 MKV_CACHE_TTL = 6 * 60 * 60
-MAX_CACHE_BYTES = 1500 * 1024 * 1024  # 1.5 GiB disk budget; tune for your Render plan
+MAX_CACHE_BYTES = 512 * 1024 * 1024         # 512 MiB default cache budget
+MAX_MKV_CONVERT_BYTES = 1024 * 1024 * 1024  # 1 GiB limit for live MKV->MP4 conversion
+
 mkv_locks: dict[str, asyncio.Lock] = {}
 mkv_cache: dict[str, tuple[Path, float]] = {}  # unique_id -> (path, last_used_ts)
+mkv_jobs: dict[str, dict] = {}               # unique_id -> {"state": ..., "detail": ...}
 
 
 # ==================== MIME HELPERS ====================
@@ -49,6 +51,8 @@ def resolve_mime_type(filename: str, telegram_mime: str | None = None, force_mp4
     cleaned_mime = (telegram_mime or "").split(";")[0].strip().lower()
     if cleaned_mime and cleaned_mime != "application/octet-stream":
         return cleaned_mime
+    if filename.lower().endswith(".mkv"):
+        return "video/x-matroska"
     guessed, _ = mimetypes.guess_type(filename)
     return guessed or "application/octet-stream"
 
@@ -156,7 +160,7 @@ async def local_file_range_chunks(path: Path, start: int, end: int):
             yield data
 
 
-# ==================== MKV CACHE & PREPARATION ====================
+# ==================== MKV CACHE & BACKGROUND PREPARATION ====================
 
 def _remove_cache_entry(unique_id: str, path: Path):
     try:
@@ -183,7 +187,6 @@ def _evict_cache_entries(protect_id: str | None = None):
     if CACHE_DIR.is_dir():
         for entry in CACHE_DIR.iterdir():
             if entry.is_file() and entry.resolve() not in tracked_paths:
-                # Keep Pyrogram session files in CACHE_DIR intact
                 if entry.suffix in {".session", ".session-journal"}:
                     continue
                 try:
@@ -217,28 +220,28 @@ async def cleanup_old_mkv_cache():
     await asyncio.to_thread(_evict_cache_entries)
 
 
-async def prepare_mkv_mp4(unique_id: str, message, original_name: str):
-    """Download and remux/transcode an MKV once, then reuse the cached MP4."""
-    await cleanup_old_mkv_cache()
-
-    cached = mkv_cache.get(unique_id)
-    if cached and cached[0].is_file():
-        mkv_cache[unique_id] = (cached[0], time.time())
-        return cached[0]
-
+async def _run_mkv_conversion(unique_id: str, message, original_name: str, file_size: int):
     lock = mkv_locks.setdefault(unique_id, asyncio.Lock())
 
     async with lock:
         cached = mkv_cache.get(unique_id)
         if cached and cached[0].is_file():
             mkv_cache[unique_id] = (cached[0], time.time())
+            mkv_jobs[unique_id] = {"state": "ready", "detail": "Cached MP4 ready"}
             return cached[0]
 
-        if not shutil.which("ffmpeg"):
-            raise HTTPException(
-                status_code=503,
-                detail="FFmpeg is not installed on the server"
+        if file_size > MAX_MKV_CONVERT_BYTES:
+            msg = (
+                f"File is {file_size / (1024**3):.2f} GiB (exceeds "
+                f"{MAX_MKV_CONVERT_BYTES / (1024**3):.2f} GiB conversion limit); "
+                "streaming directly."
             )
+            mkv_jobs[unique_id] = {"state": "too_large", "detail": msg}
+            return None
+
+        if not shutil.which("ffmpeg"):
+            mkv_jobs[unique_id] = {"state": "failed", "detail": "FFmpeg is not installed"}
+            return None
 
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         await asyncio.to_thread(_evict_cache_entries, unique_id)
@@ -248,6 +251,7 @@ async def prepare_mkv_mp4(unique_id: str, message, original_name: str):
         output_path = CACHE_DIR / f"{unique_id}.mp4"
 
         try:
+            mkv_jobs[unique_id] = {"state": "downloading", "detail": "Downloading MKV from Telegram..."}
             logger.info("Downloading MKV for conversion: %s", original_name)
 
             downloaded_path = await bot.download_media(
@@ -256,14 +260,13 @@ async def prepare_mkv_mp4(unique_id: str, message, original_name: str):
             )
 
             if not downloaded_path or not Path(downloaded_path).is_file():
-                raise HTTPException(
-                    status_code=502,
-                    detail="Telegram could not download this MKV file"
-                )
+                mkv_jobs[unique_id] = {"state": "failed", "detail": "Failed to download MKV"}
+                return None
 
             downloaded_path = str(downloaded_path)
 
-            # First try a fast remux (no video re-encoding).
+            # Fast remux first (no re-encoding)
+            mkv_jobs[unique_id] = {"state": "converting", "detail": "Remuxing MKV to MP4..."}
             remux_command = [
                 "ffmpeg", "-y",
                 "-i", downloaded_path,
@@ -275,7 +278,6 @@ async def prepare_mkv_mp4(unique_id: str, message, original_name: str):
                 str(output_path)
             ]
 
-            logger.info("Remuxing MKV to browser-compatible MP4")
             process = await asyncio.create_subprocess_exec(
                 *remux_command,
                 stdout=asyncio.subprocess.DEVNULL,
@@ -284,11 +286,15 @@ async def prepare_mkv_mp4(unique_id: str, message, original_name: str):
             _, stderr = await process.communicate()
 
             if process.returncode != 0 or not output_path.is_file():
+                output_path.unlink(missing_ok=True)
+                mkv_jobs[unique_id] = {
+                    "state": "converting",
+                    "detail": "Transcoding video/audio for browser playback..."
+                }
                 logger.warning(
                     "Fast MKV remux failed; trying H.264/AAC conversion: %s",
                     stderr.decode(errors="replace")[-1500:]
                 )
-                output_path.unlink(missing_ok=True)
 
                 transcode_command = [
                     "ffmpeg", "-y",
@@ -296,8 +302,9 @@ async def prepare_mkv_mp4(unique_id: str, message, original_name: str):
                     "-map", "0:v:0?",
                     "-map", "0:a:0?",
                     "-c:v", "libx264",
-                    "-preset", "veryfast",
-                    "-crf", "23",
+                    "-preset", "ultrafast",
+                    "-crf", "24",
+                    "-threads", "2",
                     "-c:a", "aac",
                     "-b:a", "128k",
                     "-movflags", "+faststart",
@@ -313,28 +320,55 @@ async def prepare_mkv_mp4(unique_id: str, message, original_name: str):
                 _, stderr = await process.communicate()
 
                 if process.returncode != 0 or not output_path.is_file():
+                    output_path.unlink(missing_ok=True)
                     logger.error(
                         "MKV conversion failed: %s",
                         stderr.decode(errors="replace")[-3000:]
                     )
-                    raise HTTPException(
-                        status_code=415,
-                        detail=(
-                            "This MKV could not be converted for browser playback. "
-                            "Its video/audio codecs may not be supported."
-                        )
-                    )
+                    mkv_jobs[unique_id] = {
+                        "state": "failed",
+                        "detail": "MKV conversion failed; trying direct stream."
+                    }
+                    return None
 
             mkv_cache[unique_id] = (output_path, time.time())
             await asyncio.to_thread(_evict_cache_entries, unique_id)
+            mkv_jobs[unique_id] = {"state": "ready", "detail": "MP4 ready"}
             logger.info("MKV conversion ready: %s", output_path)
             return output_path
 
         except Exception:
             output_path.unlink(missing_ok=True)
-            raise
+            logger.exception("Unexpected MKV conversion error for %s", unique_id)
+            mkv_jobs[unique_id] = {"state": "failed", "detail": "Conversion interrupted"}
+            return None
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def schedule_mkv_conversion(unique_id: str, message, original_name: str, file_size: int):
+    cached = mkv_cache.get(unique_id)
+    if cached and cached[0].is_file():
+        mkv_cache[unique_id] = (cached[0], time.time())
+        mkv_jobs[unique_id] = {"state": "ready", "detail": "Cached MP4 ready"}
+        return
+
+    if file_size > MAX_MKV_CONVERT_BYTES:
+        mkv_jobs[unique_id] = {
+            "state": "too_large",
+            "detail": (
+                f"Large file ({file_size / (1024**3):.2f} GiB) exceeds live conversion limit; "
+                "streaming directly."
+            )
+        }
+        return
+
+    existing = mkv_jobs.get(unique_id)
+    if existing and existing.get("state") in {"queued", "downloading", "converting"}:
+        return
+
+    mkv_jobs[unique_id] = {"state": "queued", "detail": "Queued for MP4 conversion..."}
+    asyncio.create_task(_run_mkv_conversion(unique_id, message, original_name, file_size))
 
 
 # ==================== MEDIA RESOLUTION HELPER ====================
@@ -451,6 +485,17 @@ async def lifespan(app: FastAPI):
 
             link = f"{Config.BASE_URL.rstrip('/')}/show/{unique_id}"
 
+            media = copied_message.video or copied_message.document or copied_message.audio
+            file_size = getattr(media, "file_size", 0) or 0
+            original_name = os.path.basename(
+                getattr(media, "file_name", None) or f"mawaflix_{unique_id}"
+            )
+            raw_mime = getattr(media, "mime_type", None) or ""
+            is_mkv = Path(original_name).suffix.lower() == ".mkv" or "matroska" in raw_mime.lower()
+
+            if is_mkv and file_size <= MAX_MKV_CONVERT_BYTES:
+                schedule_mkv_conversion(unique_id, copied_message, original_name, file_size)
+
             await status.edit_text(
                 "✅ **Upload Successful!**\n\n"
                 f"🔗 Your Link:\n{link}\n\n"
@@ -508,13 +553,45 @@ async def home():
     }
 
 
+# ==================== STREAM STATUS ====================
+
+@app.get("/status/{unique_id}")
+async def stream_status(unique_id: str):
+    message, _, file_size, original_name, raw_mime, is_mkv = await resolve_media_context(unique_id)
+    cached = mkv_cache.get(unique_id)
+    if is_mkv and cached and cached[0].is_file():
+        mkv_cache[unique_id] = (cached[0], time.time())
+        return {"state": "ready", "detail": "MP4 ready", "converted": True}
+
+    if is_mkv and file_size <= MAX_MKV_CONVERT_BYTES:
+        schedule_mkv_conversion(unique_id, message, original_name, file_size)
+
+    job = mkv_jobs.get(unique_id)
+    if job:
+        return {**job, "converted": False}
+
+    return {
+        "state": "ready",
+        "detail": "Direct streaming ready",
+        "converted": False,
+        "mime": resolve_mime_type(original_name, raw_mime, force_mp4=False),
+    }
+
+
 # ==================== SHOW PAGE ====================
 
 @app.get("/show/{unique_id}", response_class=HTMLResponse)
 async def show_page(unique_id: str):
-    _, _, _, original_name, raw_mime, is_mkv = await resolve_media_context(unique_id)
-    effective_name = f"{Path(original_name).stem}.mp4" if is_mkv else original_name
-    source_mime = resolve_mime_type(effective_name, raw_mime, force_mp4=is_mkv)
+    message, _, file_size, original_name, raw_mime, is_mkv = await resolve_media_context(unique_id)
+
+    cached = mkv_cache.get(unique_id)
+    has_mp4 = bool(is_mkv and cached and cached[0].is_file())
+    if is_mkv and not has_mp4 and file_size <= MAX_MKV_CONVERT_BYTES:
+        schedule_mkv_conversion(unique_id, message, original_name, file_size)
+
+    effective_name = f"{Path(original_name).stem}.mp4" if (is_mkv and has_mp4) else original_name
+    source_mime = resolve_mime_type(effective_name, raw_mime, force_mp4=(is_mkv and has_mp4))
+    size_gb = f"{file_size / (1024**3):.2f} GiB"
 
     html = f"""
     <!DOCTYPE html>
@@ -565,20 +642,20 @@ async def show_page(unique_id: str):
         </header>
         <main>
             <div class="player">
-                <video controls playsinline preload="metadata" controlsList="nodownload">
+                <video id="video-player" controls playsinline preload="metadata" controlsList="nodownload">
                     <source src="/stream/{unique_id}" type="{source_mime}">
                     Your browser does not support HTML5 video.
                 </video>
             </div>
             <div class="details">
                 <h2>🎬 MAWAFLIX STREAM</h2>
-                <p class="description">Your video is stored securely in Telegram.</p>
+                <p class="description">File: {original_name} ({size_gb}) — stored securely in Telegram.</p>
                 <p class="status" id="player-status">✓ Video link verified</p>
             </div>
         </main>
         <footer>Powered by MAWAFLIX STREAM</footer>
         <script>
-            const video = document.querySelector("video");
+            const video = document.getElementById("video-player");
             const status = document.getElementById("player-status");
             video.addEventListener("waiting", () => {{
                 status.textContent = "⏳ Buffering video...";
@@ -587,8 +664,23 @@ async def show_page(unique_id: str):
                 status.textContent = "▶️ Playing video";
             }});
             video.addEventListener("error", () => {{
-                status.textContent = "❌ Playback failed. Check the file format or server logs.";
+                status.textContent = "❌ Playback failed. Large MKV files or unsupported codecs may not play directly in all browsers.";
             }});
+
+            async function pollStatus() {{
+                try {{
+                    const res = await fetch("/status/{unique_id}");
+                    if (!res.ok) return;
+                    const data = await res.json();
+                    if (["queued", "downloading", "converting"].includes(data.state)) {{
+                        status.textContent = "⚙️ " + (data.detail || "Preparing video...");
+                        setTimeout(pollStatus, 4000);
+                    }} else if (data.state === "too_large") {{
+                        status.textContent = "ℹ️ " + data.detail;
+                    }}
+                }} catch (_) {{}}
+            }}
+            pollStatus();
         </script>
     </body>
     </html>
@@ -602,17 +694,28 @@ async def show_page(unique_id: str):
 async def stream_response(unique_id: str, request: Request):
     message, _, file_size, original_name, raw_mime, is_mkv = await resolve_media_context(unique_id)
 
-    if is_mkv:
-        final_path = await prepare_mkv_mp4(unique_id, message, original_name)
+    cached = mkv_cache.get(unique_id)
+    if is_mkv and cached and cached[0].is_file():
+        mkv_cache[unique_id] = (cached[0], time.time())
+        final_path = cached[0]
         actual_size = final_path.stat().st_size
         download_name = f"{Path(original_name).stem}.mp4"
         source_kind = "local"
+        force_mp4 = True
+    elif is_mkv and file_size <= MAX_MKV_CONVERT_BYTES:
+        # Kick off background conversion if not started yet, then stream directly in the meantime
+        schedule_mkv_conversion(unique_id, message, original_name, file_size)
+        actual_size = file_size
+        download_name = original_name
+        source_kind = "telegram"
+        force_mp4 = False
     else:
         actual_size = file_size
         download_name = original_name
         source_kind = "telegram"
+        force_mp4 = False
 
-    stream_mime = resolve_mime_type(download_name, raw_mime, force_mp4=is_mkv)
+    stream_mime = resolve_mime_type(download_name, raw_mime, force_mp4=force_mp4)
 
     range_header = request.headers.get("range")
 
@@ -675,5 +778,7 @@ async def health():
         "database": "connected" if db.client else "disconnected",
         "bot": "connected" if bot and bot.is_connected else "disconnected",
         "ffmpeg": bool(shutil.which("ffmpeg")),
+        "max_mkv_convert_bytes": MAX_MKV_CONVERT_BYTES,
+        "max_cache_bytes": MAX_CACHE_BYTES,
         "streaming": "HTTP Range enabled"
     }
