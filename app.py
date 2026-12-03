@@ -43,6 +43,25 @@ chunk_cache_bytes = 0
 chunk_cache_lock = asyncio.Lock()
 
 
+def _cleanup_session_dir(directory: Path):
+    """Remove leftover session/temp files before starting the client so disk never fills."""
+    if not directory.exists():
+        directory.mkdir(parents=True, exist_ok=True)
+        return
+
+    removed = 0
+    for entry in directory.iterdir():
+        try:
+            if entry.is_file() or entry.is_symlink():
+                entry.unlink(missing_ok=True)
+                removed += 1
+        except Exception:
+            logger.warning("Could not remove stale session file: %s", entry)
+
+    if removed:
+        logger.info("Cleaned %s stale session/temp file(s) from %s", removed, directory)
+
+
 # ==================== TELEGRAM CHUNK LRU CACHE ====================
 
 async def _get_cached_chunk(key: tuple[int, int, int]) -> bytes | None:
@@ -264,6 +283,7 @@ async def lifespan(app: FastAPI):
 
     logger.info("Starting MAWAFLIX STREAM V3...")
 
+    _cleanup_session_dir(SESSION_DIR)
     await db.connect()
 
     bot = Client(
@@ -276,10 +296,9 @@ async def lifespan(app: FastAPI):
 
     @bot.on_message(filters.private, group=-1)
     async def debug_handler(client, message):
-        logger.info(
-            "INCOMING MESSAGE: user=%s, text=%s, message_id=%s",
+        logger.debug(
+            "INCOMING MESSAGE: user=%s, message_id=%s",
             message.from_user.id if message.from_user else "unknown",
-            message.text or message.caption or "Media message",
             message.id
         )
 
@@ -553,7 +572,7 @@ async def stream_response(unique_id: str, request: Request):
             headers=headers
         )
 
-    logger.info(
+    logger.debug(
         "Streaming %s (%s) [zero-disk]: bytes %s-%s of %s (status %s)",
         unique_id, stream_mime, start, end, file_size, status_code
     )
