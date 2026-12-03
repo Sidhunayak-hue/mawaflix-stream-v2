@@ -464,6 +464,11 @@ async def show_page(unique_id: str):
             logger.exception("Could not read media duration: id=%s", unique_id)
 
     duration_js = str(duration_seconds) if duration_seconds else "null"
+    logger.info(
+    "VIDEO DURATION METADATA: id=%s duration=%s",
+    unique_id,
+    duration_seconds
+)
     html = f"""
     <!DOCTYPE html>
     <html lang="en">
